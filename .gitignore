@@ -1,0 +1,31 @@
+# Local agent instructions and planning notes
+AGENTS.md
+AGENTS.override.md
+/PLAN.md
+/DESIGN.md
+/plan/
+/design/
+/.agents/
+/.codex/
+
+# Local runs and credentials
+/.local/
+/.porpoise/
+/state/
+checkpoint.json
+.env
+.env.*
+!.env.example
+
+# Python and local tooling
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.coverage
+.DS_Store
+.idea/
+.vscode/
+*.egg-info/
+/build/
+/dist/

@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "porpoise"
+version = "0.2.0"
+description = "Run bounded tasks across local Codex sessions with quota-aware handoffs."
+readme = "README.md"
+requires-python = ">=3.9"
+
+[project.scripts]
+porpoise = "porpoise.cli:main"
+
+[tool.setuptools]
+packages = ["porpoise"]
+package-dir = {"" = "src"}

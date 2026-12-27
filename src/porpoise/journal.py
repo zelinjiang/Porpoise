@@ -1,0 +1,131 @@
+"""Single-writer checkpoints for a trusted, local Porpoise state directory."""
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import tempfile
+
+
+def _checksum(state):
+    data = json.dumps(state, sort_keys=True, allow_nan=False).encode()
+    return hashlib.sha256(data).hexdigest()
+
+
+def _sync_directory(path):
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+class Journal:
+    """Hold the project lock across validation, dispatch and checkpointing."""
+
+    def __init__(self, project: Path):
+        self.fd = None
+        self.project = project.resolve(strict=True)
+        if hasattr(fcntl, "F_GETPATH"):
+            # macOS realpath can retain alternate spellings on case-insensitive disks.
+            fd = os.open(self.project, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                actual = fcntl.fcntl(fd, fcntl.F_GETPATH, bytes(1024))
+                self.project = Path(os.fsdecode(actual.split(b"\0")[0]))
+            finally:
+                os.close(fd)
+        home = Path(os.environ.get("PORPOISE_HOME", "~/.local/state/porpoise")).expanduser().resolve()
+        if home.is_relative_to(self.project) or any(
+                p.exists() and p.samefile(self.project) for p in (home, *home.parents)):
+            raise RuntimeError("Keep PORPOISE_HOME outside the project")
+        self.root = home / hashlib.sha256(os.fsencode(self.project)).hexdigest()
+
+    def __enter__(self):
+        self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.fd = os.open(self.root / ".lock", os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            os.close(self.fd)
+            raise RuntimeError("Cannot lock project for exclusive use") from exc
+        self.path = None
+        return self
+
+    def __exit__(self, *args):
+        # Never LOCK_UN. A server started with pass_fds=(journal.fd,) may
+        # still hold the same open file description after controller exit.
+        os.close(self.fd)
+        self.fd = None
+
+    def _path(self, run):
+        if not isinstance(run, str) or not re.fullmatch("[0-9a-f]{32}", run):
+            raise RuntimeError("Expected a hexadecimal run identifier")
+        return self.root / run / "checkpoint.json"
+
+    def _validate(self, state, run):
+        if (not isinstance(state, dict) or state.get("run") != run
+                or state.get("project") != str(self.project)
+                or not isinstance(state.get("status"), str) or not state["status"]):
+            raise RuntimeError("Invalid checkpoint identity or status")
+
+    def snapshot(self, run):
+        """Read a single atomically published checkpoint without taking the writer lock."""
+        path = self._path(run)
+        try:
+            record = json.loads(path.read_bytes())
+        except (FileNotFoundError, ValueError) as exc:
+            raise RuntimeError(f"Missing or unreadable checkpoint: {path}") from exc
+        if not isinstance(record, dict) or record.get("sha256") != _checksum(record.get("state")):
+            raise RuntimeError(f"Checkpoint checksum mismatch: {path}")
+        self._validate(record["state"], run)
+        return record["state"]
+
+    def start(self, state: dict):
+        if self.fd is None:
+            raise RuntimeError("Journal is not locked")
+        run = state["run"]
+        path = self._path(run)
+        self._validate(state, run)
+        for entry in self.root.iterdir():
+            if entry.name != ".lock" and self.snapshot(entry.name)["status"] not in ("done", "cancelled"):
+                raise RuntimeError(f"Unresolved run: {entry.name}")
+        # A missing checkpoint leaves a visible run directory, blocking dispatch.
+        path.parent.mkdir(mode=0o700)
+        _sync_directory(self.root)
+        self.path = path
+        self._write(state)
+
+    def load(self, run_id: str) -> dict:
+        if self.fd is None:
+            raise RuntimeError("Journal is not locked")
+        state = self.snapshot(run_id)
+        self.path = self._path(run_id)
+        self._digest = _checksum(state)
+        return state
+
+    def save(self, state: dict):
+        run = state["run"]
+        if self.fd is None or self._path(run) != self.path:
+            raise RuntimeError("Run does not match the open checkpoint")
+        self._validate(state, run)
+        previous = self.snapshot(run)
+        if previous["status"] in ("done", "cancelled") or _checksum(previous) != self._digest:
+            raise RuntimeError("Checkpoint already completed or changed")
+        self._write(state)
+
+    def _write(self, state):
+        digest = _checksum(state)
+        with tempfile.NamedTemporaryFile(dir=self.path.parent, delete=False) as staged:
+            temp = Path(staged.name)
+            try:
+                staged.write(json.dumps(dict(state=state, sha256=digest), indent=2).encode())
+                staged.flush()
+                os.fsync(staged.fileno())
+                os.replace(temp, self.path)
+            finally:
+                temp.unlink(missing_ok=True)
+        _sync_directory(self.path.parent)
+        if self.snapshot(state["run"]) != state:
+            raise RuntimeError("Checkpoint readback mismatch")
+        self._digest = digest

@@ -1,0 +1,13 @@
+{
+  "project": ".",
+  "goal": "Create and independently verify a one-line color label.",
+  "constraints": ["Do not modify existing files. Do not create any other files."],
+  "decisions": ["Use lowercase ocean blue with a hyphen between the words and a single final newline."],
+  "skill": null,
+  "timeout_seconds": 900,
+  "context_threshold": 0,
+  "steps": [
+    {"id": "label", "write": true, "task": "Use the shell to create label.txt according to the decision. Return only CREATED.", "expect": "CREATED", "file": {"path": "label.txt", "content": "ocean-blue\n"}},
+    {"id": "inspect", "verify": true, "check_path": "label.txt", "task": "Read label.txt from disk using the shell. Independently verify exact bytes against the decision. Return only PASS or FAIL.", "expect": "PASS"}
+  ]
+}

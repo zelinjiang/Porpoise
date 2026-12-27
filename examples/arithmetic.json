@@ -1,0 +1,13 @@
+{
+  "project": ".",
+  "goal": "Compute the number of individual items in two lots of boxes.",
+  "constraints": ["Use integers only. No tools for arithmetic."],
+  "decisions": ["Each box holds a pair, so double the box count."],
+  "skill": null,
+  "timeout_seconds": 900,
+  "context_threshold": 60000,
+  "steps": [
+    {"id": "count", "task": "Add the box counts 17 and 24. Return just the box count.", "expect": "41"},
+    {"id": "check", "verify": true, "task": "Independently check the previous result against 17 and 24 boxes. If correct apply the packing decision and return just the individual item count. Otherwise return FAIL.", "expect": "82"}
+  ]
+}
