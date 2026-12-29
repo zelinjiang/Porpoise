@@ -11,8 +11,7 @@ def _object(value, name):
 
 def parse(result, now):
     """Read only included Codex usage. Reset times are Unix seconds."""
-    if _object(result, "account usage").get("ordinaryUsageAllowed") is not True:
-        raise ValueError("ordinary included usage is not confirmed")
+    allowed = _object(result, "account usage").get("ordinaryUsageAllowed")
 
     buckets = result.get("rateLimitsByLimitId")
     if buckets is None:
@@ -25,7 +24,7 @@ def parse(result, now):
             raise ValueError("conflicting quota bucket identity")
 
     spend = bucket.get("spendControlReached")
-    if bucket.get("rateLimitReachedType") is not None or (spend is not None and spend is not False):
+    if spend is not None and spend is not False:
         raise ValueError("Codex usage blocked or spend control unclear")
 
     snapshot = {}
@@ -41,6 +40,13 @@ def parse(result, now):
         if type(reset) is not int or not now < reset <= now + minutes * 60:
             raise ValueError(f"stale or invalid {key} reset time")
         snapshot[name] = {"remaining": 100 - used, "reset": reset}
+    # A zero window can only schedule a wait, never authorize work or repair.
+    reached = bucket.get("rateLimitReachedType")
+    exhausted = any(w["remaining"] == 0 for w in snapshot.values())
+    wait_only = exhausted and type(allowed) is bool and reached in (
+        None, "rate_limit_reached", "rateLimitReached")
+    if not wait_only and (allowed is not True or reached is not None):
+        raise ValueError("ordinary included usage is not confirmed")
     return snapshot
 
 

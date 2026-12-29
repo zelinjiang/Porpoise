@@ -2,12 +2,12 @@
 from contextlib import suppress
 import json
 import os
-import re
 import time
 import uuid
 
 from . import progress, quota
-from .native import Native, CompactFailure, PauseViolation, UserStopped
+from .native import Native, CompactFailure, UserStopped
+from .members import family, pages
 from .server import final_answer, require
 
 
@@ -32,12 +32,13 @@ def idle(server, tid, parent=None):
             time.sleep(delay)
         thread = server.call("thread/read", threadId=tid, includeTurns=False)["thread"]
         require(thread["id"] == tid and thread["parentThreadId"] == parent
-                and thread["cwd"] == str(server.project), "Wrong thread or project: " + tid)
+                and (parent is not None or thread["cwd"] == str(server.project)), "Wrong thread or project: " + tid)
         recent = server.call("thread/turns/list", threadId=tid, sortDirection="desc",
-                             limit=2, itemsView="full")["data"]
+                             limit=2 if parent is None else 1,
+                             itemsView="full" if parent is None else "notLoaded")["data"]
         if thread["status"]["type"] in ("idle", "notLoaded") and all(
                 t["status"] in ("completed", "interrupted", "failed")
-                and t.get("itemsView", "full") == "full" for t in recent):
+                and (parent is not None or t.get("itemsView", "full") == "full") for t in recent):
             return list(reversed(recent))
     raise RuntimeError("Unconfirmed idle thread: " + tid)
 
@@ -58,11 +59,20 @@ def reconcile(server, state):
                      reason="Incorporate the latest native user update")
         if turns[-1]["status"] == "interrupted":
             state["status"] = "cancelled"
+    members = family(server, state["supervisor"], state["workers"])
+    # A settled extra turn is recoverable. Never trust an earlier handoff for it.
+    unexpected = members.keys() - state["workers"].keys()
     for child, receipt in state["workers"].items():
         recent = idle(server, child, receipt["parent"])
-        require(recent and recent[-1]["id"] == receipt["turn"]
-                and recent[-1]["status"] == receipt.get("status", "completed"),
-                "Worker changed outside its assignment: " + child)
+        require(recent, "Missing worker history: " + child)
+        if recent[-1]["id"] != receipt["turn"]:
+            unexpected.add(child)
+        else:
+            require(recent[-1]["status"] == receipt.get("status", "completed"),
+                    "Worker history changed: " + child)
+    if unexpected and state["status"] != "cancelled":
+        state.update(repair=False, status="repair", reason="Reconcile additional native work", context=None)
+        collect(server, state, {"items": []})
     if state["progress"]:
         changed = []
         for name, digest in state["artifacts"].items():
@@ -78,123 +88,49 @@ def reconcile(server, state):
                 state["status"] = "ready"
 
 
-def verifier(server, state, child):
-    receipt = state["workers"][child]
-    name = receipt["path"].split("/")[-1]
-    if name != "verify" and not name.startswith("verify_"):
-        return False
-    turns = idle(server, child, receipt["parent"])
-    if (len(turns) != 1 or turns[0]["id"] != receipt["turn"]
-            or turns[0]["status"] != "completed"):
-        return False
-    items = turns[0]["items"]
-    answer = final_answer(items)
-    if (re.match(r"^PASS[.:!]?\s+\S", answer)
-            and not any(i["type"] == "fileChange" for i in items)):
-        state["verification"] = dict(child=child, evidence=answer[:512])
-        return True
-    return False
-
-
 def collect(server, state, turn):
-    """Join activity with actual native child turns, including warm corrections."""
-    parent = state["supervisor"]
-    events = []
-    stopping = False
-    for item in turn["items"]:
-        if item["type"] == "userMessage":
-            stopping |= any(p.get("text", "").startswith(("DRAIN now.", "PAUSE now.", "ESCALATE."))
-                            for p in item.get("content", []))
-        if item["type"] == "subAgentActivity":
-            if stopping and item["kind"] == "started":
-                state["violation"] = "New worker dispatched after stop signal"
-            events.append(item)
+    """Persist native identities and terminal turns, independent of business reports."""
+    root = state["supervisor"]
     workers = state["workers"]
-    paths = {i["agentThreadId"]: i["agentPath"] for i in events}
-    loaded = server.call("thread/loaded/list")
-    require(not loaded.get("nextCursor") and set(loaded["data"]) <= {parent, *paths, *workers},
-            "Unaccounted native thread")
-    for child in set(loaded["data"]) - {parent, *paths}:
-        receipt = workers[child]
-        turns = idle(server, child, receipt["parent"])
-        require(turns and turns[-1]["id"] == receipt["turn"], "Unreported worker activity")
-    if state.get("repair"):
-        require(not paths, "Unexpected delegation during repair")
-        return state.get("verified", False)
-
+    started = {i["agentThreadId"] for i in turn["items"]
+               if i["type"] == "subAgentActivity" and i["kind"] == "started"}
+    members = family(server, root, started.union(workers))
+    batch = []
     forced = set(state.get("forced", []))
-    active = set()
-    fresh = set()
-    for event in events:
-        child, kind = event["agentThreadId"], event["kind"]
-        if kind == "started":
-            if child not in workers:
-                fresh.add(child)
-            active.add(child)
-        elif kind in ("completed", "interrupted"):
-            active.discard(child)
-            if kind == "interrupted":
-                forced.add(child)
-    for child, path in paths.items():
-        old = workers.get(child)
-        require(child in fresh or (old and old["parent"] == parent and old["path"] == path
-                and old.get("window") == state.get("window")), "Unattributed or cross-window worker")
+    for child, row in members.items():
+        parent = row["parentThreadId"]
         turns = idle(server, child, parent)
-        require(turns, "Missing worker history")
+        require(turns, "Missing worker history: " + child)
         latest = turns[-1]
-        # Native workers can report back to the parent verified by idle().
-        for child_turn in turns:
-            for item in child_turn["items"]:
-                if item["type"] == "subAgentActivity":
-                    require(item.get("kind") == "interacted"
-                            and item.get("agentThreadId") == parent
-                            and item.get("agentPath") == "/root", "Nested delegation")
+        old = workers.get(child)
+        if old and latest["id"] == old["turn"]:
+            require(old["parent"] == parent and latest["status"] == old.get("status", "completed"),
+                    "Worker history changed: " + child)
+            continue
+        require(not state.get("repair"), "Unexpected delegation during repair")
+        if old and old.get("window") != state.get("window"):
+            state["late"] = True
         if latest["status"] != "completed":
             forced.add(child)
-        else:
-            require(child not in active or child in forced, "Unreconciled worker activity")
-            final_answer(latest["items"])
-        workers[child] = dict(turn=latest["id"], path=path, parent=parent,
+        if (turn.get("completedAt") is not None and latest.get("completedAt") is not None
+                and latest["completedAt"] > turn["completedAt"]):
+            state["late"] = True
+        workers[child] = dict(turn=latest["id"], parent=parent,
                               window=state.get("window"), status=latest["status"])
-    require(forced <= paths.keys(), "Unattributed interruption")
-    state.update(batch=list(paths), forced=sorted(forced))
-    # Verification must be independent, fresh and after every producer.
-    last = events[-1]["agentThreadId"] if events else None
-    last_start = max((n for n, e in enumerate(events) if e["kind"] == "started"), default=0)
-    independent = last in fresh and all(e["agentThreadId"] == last for e in events[last_start:])
-    state["verified"] = bool(independent and not forced and not state.get("stopped")
-                             and verifier(server, state, last))
-    return state["verified"]
-
-
-def request_verification(result, head):
-    result.update(status="continue", next="Only reverify the current files with a fresh "
-                  "independent verifier. Do not redo previous work. Block on discrepancies.",
-                  unfinished=[dict(id="recheck-" + head, owner="supervisor",
-                                   summary="Recheck current artifacts against effective requirements")])
+        batch.append(child)
+    require(forced <= workers.keys(), "Unattributed interruption")
+    state.update(batch=batch, forced=sorted(forced))
 
 
 def accept(server, state, turn):
-    """Validate the supervisor's claims against the separate worker receipts."""
-    result = progress.parse(final_answer(turn["items"]), server.project, state["progress"])
-    records = {w["name"]: w for w in result["workers"]}
-    names = {c: state["workers"][c]["path"].split("/")[-1] for c in state["batch"]}
-    require(set(records) == set(names.values()), "Worker list does not match native activity")
-    for child in state["forced"]:
-        name = names[child]
-        require(records[name]["status"] in ("interrupted", "uncertain") and result["uncertain"]
-                and result["unfinished"], "Interrupted work requires reconciliation")
-    if result["status"] == "done" and not state["verified"]:
-        require(not state.get("rechecking"), "Missing independent verification")
-        request_verification(result, state["head"])
-        state["rechecking"] = True
-    require(result != state["progress"] or state.get("pause"), "No progress")
+    """The supervisor decides completion. The controller confirms recoverability."""
+    result = progress.parse(final_answer(turn["items"]), server.project)
+    if state.get("forced"):
+        require(result["status"] != "done" and (result["uncertain"] or result["unfinished"]),
+                "Interrupted work requires reconciliation")
     hashes = progress.digests(result, server.project)
     state.pop("reason", None)
     state.pop("changed", None)
-    # Keep the initial interpretation apart from later effective decisions.
-    if result["decisions"] and "initial_decisions" not in state:
-        state["initial_decisions"] = result["decisions"].copy()
     status = result["status"]
     state.update(progress=result, artifacts=hashes, retries=0,
                  status=status if status in ("done", "blocked") else "ready")
@@ -224,17 +160,20 @@ def recover(server, state):
     require(state.get("active") == turn["id"], "Unknown dispatch outcome")
     collect(server, state, turn)
     state.update(head=turn["id"], active=None)
-    if state.get("stopped") or (turn["status"] == "interrupted" and not state.get("escalated")):
+    if state.get("stopped") or (turn["status"] == "interrupted" and not state.get("escalated")
+                                and not state.get("request_pending")):
         state.update(status="cancelled", wake=None)
         return
-    if state.get("violation"):
-        state.update(status="blocked", reason=state["violation"])
+    if state.pop("request_pending", None):
+        state.update(status="repair", reason="Review unresolved native request before continuing")
         return
     try:
+        require(not state.get("late"), "Reconcile worker results after the supervisor handoff")
         require(turn["status"] == "completed", "Reconstruct the unsuccessful work turn")
         accept(server, state, turn)
     except (ValueError, RuntimeError, OSError) as error:
         state.update(status="blocked" if state["repair"] else "repair", reason=str(error)[:240])
+        server.event("handoff_unconfirmed", turn=turn["id"], reason=state["reason"])
 
 
 def occupancy(usage):
@@ -329,9 +268,11 @@ def dispatch(server, journal, state, snapshot, report):
     prior = None if replace else state["supervisor"]
     repair = state["status"] == "repair"
     tid, model = server.open(prior, state["model"], state["effort"], readonly=repair)
+    if server.attention:
+        return
     if replace:
         require(tid != state["supervisor"], "Expected a new supervisor")
-        state.update(previous=state["supervisor"], head=None, context=None)
+        state.update(previous=state["supervisor"], head=None, context=None, workers={})
     prompt = progress.prompt(state["contract"], state["progress"], repair)
     prompt += (f"\nRemaining allowance now: five-hour {snapshot['five']['remaining']}%, "
                f"weekly {snapshot['week']['remaining']}%. Stop new assignments at "
@@ -340,16 +281,14 @@ def dispatch(server, journal, state, snapshot, report):
     if state.get("changed"):
         prompt += "\nReconcile these changed paths before planning: " + json.dumps(state["changed"])
     if repair:
-        names = [state["workers"][c]["path"].split("/")[-1] for c in state.get("batch", [])]
-        interrupted = [state["workers"][c]["path"].split("/")[-1] for c in state.get("forced", [])]
-        prompt += f"\nRepair reason: {state['reason']}. Workers: {names}. Interrupted: {interrupted}."
+        prompt += f"\nRepair reason: {state['reason']}. Interrupted threads: {state.get('forced', [])}."
     else:
         window = [snapshot["five"]["reset"], snapshot["week"]["reset"]]
         if state.get("window") and state["window"] != window:
             prompt += "\nNew quota window. Use only NEW workers. Reconcile partial work first."
-        state.update(window=window, forced=[], batch=[], verified=False)
+        state.update(window=window, forced=[], batch=[])
     state.update(supervisor=tid, model=model, status="running", active=None, repair=repair,
-                 pause=None, context=None, pid=server.proc.pid, escalated=False)
+                 pause=None, context=None, pid=server.proc.pid, escalated=False, late=False)
     journal.save(state)
     report("supervisor", tid, model, state["effort"])
 
@@ -367,17 +306,17 @@ def dispatch(server, journal, state, snapshot, report):
         if not state["active"]:
             state.update(status="cancelled", wake=None)
             return
-    except PauseViolation as exc:
-        if not state.get("escalated"):
-            state["violation"] = str(exc)
     else:
         require(turn == state["active"], "Unexpected work turn")
         state.update(context=occupancy(usage), pause=pause)
+    state["late"] = server.late is True
     if server.stop_snapshot:
         latch(state, server.stop_snapshot)
-    state["forced"] = sorted(set(state["forced"]).union(server.forced))
     journal.save(state)
+    server.stage = "collect"
     recover(server, state)
+    if state["status"] not in ("done", "cancelled"):
+        journal.save(state)
     for child in state.get("batch", []):
         receipt = state["workers"][child]
         server.event("worker_idle", child=child, turn=receipt["turn"], status=receipt["status"])
@@ -395,20 +334,32 @@ def round_trip(server, journal, state, report):
     if state["status"] == "cancelled" or server.cancelled():
         state.update(status="cancelled", wake=None)
         return
+    repair = state["status"] == "repair"
+    if repair and server.session and not server.session[3]:
+        # Reconciliation can discover a user update on a warm work server.
+        return
+    server.stage = "quota"
     snapshot = fresh_limits(server)
     latch(state, snapshot)
-    repair = state["status"] == "repair"
-    if repair and state["wake"]:
-        require(available(snapshot), "Insufficient allowance to repair paused checkpoint")
+    if server.attention or (repair and not available(snapshot)):
+        return
     if not recovering and (repair or (state["status"] != "retry" and not state["wake"])):
+        server.stage = "repair" if repair else "work"
         dispatch(server, journal, state, snapshot, report)
+        if server.attention:
+            return
         if state["status"] in ("done", "blocked", "cancelled"):
             state["wake"] = None
             return
-        if state["pause"] == "unavailable":
-            time.sleep(10)
-        snapshot = fresh_limits(server)
-        latch(state, snapshot)
+        if state.get("wake") and any(w["remaining"] == 0 for w in state["quota"].values()):
+            # A confirmed exhausted window already supplies the next safe read.
+            snapshot = state["quota"]
+        else:
+            if state["pause"] == "unavailable":
+                time.sleep(10)
+            server.stage = "quota"
+            snapshot = fresh_limits(server)
+            latch(state, snapshot)
 
     if state["status"] == "ready" and state["progress"]:
         journal.save(state)
@@ -422,8 +373,11 @@ def round_trip(server, journal, state, report):
         reconcile(server, state)
         if state["status"] != "retry":
             return
-        if state["supervisor"] not in server.call("thread/loaded/list")["data"]:
+        if state["supervisor"] not in pages(server, "thread/loaded/list"):
             server.open(state["supervisor"], state["model"], state["effort"])
+        if server.attention:
+            return
+        server.stage = "compact"
         compact(server, journal, state)
         if state["status"] in ("ready", "replace"):
             state["compact_head"] = state["head"]
@@ -441,96 +395,149 @@ def advance(journal, run, report, once=False):
         try:
             return _advance(journal, run, report, once)
         except (RuntimeError, ValueError, OSError) as error:
+            saved = {}
             with suppress(RuntimeError, ValueError, OSError):
                 saved = journal.snapshot(run)
-                journal.event(saved, "error", kind=type(error).__name__, status=saved["status"])
+                journal.event(saved, "error", kind=type(error).__name__, status=saved["status"],
+                              stage=getattr(error, "stage", "lifecycle"), detail=str(error)[:240],
+                              turn=saved.get("active"), pid=saved.get("pid"))
+                if hasattr(error, "cleanup"):
+                    journal.event(saved, "cleanup_error", detail=str(error.cleanup)[:240],
+                                  pid=saved.get("pid"))
                 if saved["status"] not in ("cancelled", "done", "blocked"):
                     journal.save(dict(saved, last_error=str(error)[:240]))
-            if not isinstance(error, (TimeoutError, ConnectionError)) or attempt == 3:
+            if saved.get("status") == "closing":
+                report("Task completion saved. Server cleanup is unconfirmed. See", journal.log_path(run))
+            if (hasattr(error, "cleanup") or not isinstance(error, (TimeoutError, ConnectionError))
+                    or attempt == 3):
                 raise
             time.sleep(2 ** attempt)
 
 
-def _advance(journal, run, report, once):
-    while True:
-        state = journal.load(run)
-        require(state.get("version") == 2 and state["status"] not in ("cancelled", "done", "blocked"),
-                state.get("reason", "Run is " + state["status"]))
-        if state.get("pid"):
-            try:
-                os.killpg(state["pid"], 0)
-            except ProcessLookupError:
-                pass
-            else:
-                raise RuntimeError("Prior server group still exists")
-        def cancelled():
-            return journal.cancel_requested(run)
+def waiting(state):
+    return (state["wake"] and state["status"] not in ("running", "compacting")
+            and not (state["status"] == "repair" and available(state["quota"])))
 
-        if state["status"] == "stopping":
-            state.pop("pid", None)
-            journal.save(dict(state, status="cancelled", wake=None))
-            journal.event(state, "cancelled")
-            report("cancelled")
-            return
-        if state["wake"] and state["status"] not in ("running", "compacting", "repair"):
-            remaining = max(0, state["wake"] - time.time())
-            while remaining > 0 and not cancelled():
-                interval = min(5, remaining)
-                time.sleep(interval)
-                remaining -= interval
+
+def wait_for_reset(journal, state, cancelled, server=None):
+    while not cancelled():
+        remaining = state["wake"] - time.time()
+        if remaining <= 0:
             state["wake"] = None
-            if not cancelled():
-                journal.event(state, "recheck")
-        if cancelled() and state["status"] not in ("running", "compacting", "closing"):
-            state.pop("pid", None)
-            cancel_run(journal, state)
-            report("cancelled")
+            journal.event(state, "recheck")
             return
+        if server:
+            server.drain_inbox()
+            if server.attention:
+                return
+        time.sleep(min(5, remaining))
 
-        def event(name, **fields):
-            journal.event(state, name, **fields)
-            if (name == "quota_read" and state["status"] == "running"
-                    and quota.draining(fields, state["reserve"])):
-                latch(state, fields)
-                journal.save(state)
-            if name in ("worker_interrupt", "worker_interrupted", "supervisor_interrupt"):
-                if name == "supervisor_interrupt":
-                    state["escalated"] = True
-                elif fields["child"] not in state["forced"]:
-                    state["forced"].append(fields["child"])
-                journal.save(state)
 
-        with Native(journal.project, journal.fd) as server:
+def _advance(journal, run, report, once):
+    state = journal.load(run)
+    require(state.get("version") == 2 and state["status"] not in ("cancelled", "done", "blocked"),
+            state.get("reason", "Run is " + state["status"]))
+    if state.get("pid"):
+        try:
+            os.killpg(state["pid"], 0)
+        except ProcessLookupError:
+            state.pop("pid")
+        else:
+            raise RuntimeError("Prior server group still exists")
+
+    def cancelled():
+        return journal.cancel_requested(run)
+
+    def event(name, **fields):
+        journal.event(state, name, **fields)
+        if (name == "quota_read" and state["status"] == "running"
+                and quota.draining(fields, state["reserve"])):
+            latch(state, fields)
+            journal.save(state)
+        if name == "cleanup_unconfirmed":
+            # Do not publish partially reconciled in-memory work during unwinding.
+            saved = journal.snapshot(run)
+            journal.save(dict(saved, pid=fields["pid"]))
+        if name == "user_required" and state["status"] == "running":
+            state["request_pending"] = True
+            journal.save(state)
+        if name == "workers_pending":
+            state["late"] = True
+            journal.save(state)
+        if name == "supervisor_interrupt":
+            state["escalated"] = True
+            journal.save(state)
+
+    def announce():
+        wake = state["wake"]
+        journal.event(state, "waiting" if wake else state["status"], wake=wake)
+        report(state["status"], state.get("reason", ""),
+               "waiting until " + str(wake) if wake else "")
+
+    if state["status"] in ("stopping", "closing"):
+        state.pop("last_error", None)
+        state.update(status="cancelled" if state["status"] == "stopping" else "done", wake=None)
+        journal.save(state)
+        announce()
+        return
+    if waiting(state):
+        wait_for_reset(journal, state, cancelled)
+    if cancelled() and state["status"] not in ("running", "compacting"):
+        cancel_run(journal, state)
+        report("cancelled")
+        return
+
+    while True:
+        instance = Native(journal.project, journal.fd)
+        instance.report = report
+        instance.event = event
+        with instance as server:
             server.cancelled = cancelled
             server.event = event
-            if state["status"] == "closing":
-                reconcile(server, state)
-                if state["status"] == "closing":
-                    state["status"] = "done"
-            else:
-                round_trip(server, journal, state, report)
             state["pid"] = server.proc.pid
-            if cancelled() and state["status"] != "done":
-                state.update(status="cancelled", wake=None)
-            terminal = state["status"] if state["status"] in ("done", "cancelled") else None
-            if terminal or state["status"] == "blocked":
-                state["wake"] = None
-            if terminal:
-                state["status"] = "closing" if terminal == "done" else "stopping"
             journal.save(state)
+            while True:
+                server.stage = "reconcile"
+                readonly = state["status"] == "repair"
+                if cancelled() and state["status"] not in ("running", "compacting"):
+                    state["status"] = "cancelled"
+                else:
+                    round_trip(server, journal, state, report)
+                if cancelled() and state["status"] != "done":
+                    state.update(status="cancelled", wake=None)
+                terminal = state["status"] if state["status"] in ("done", "cancelled") else None
+                if terminal or state["status"] == "blocked":
+                    state["wake"] = None
+                if terminal:
+                    state["status"] = "closing" if terminal == "done" else "stopping"
+                server.stage = "checkpoint"
+                journal.save(state)
+                immediate = state["status"] == "repair" and state["wake"] and not waiting(state)
+                if terminal or state["status"] == "blocked" or server.attention or (once and not immediate):
+                    break
+                if immediate:
+                    event("repair_needed")
+                else:
+                    announce()
+                if waiting(state):
+                    server.stage = "wait"
+                    wait_for_reset(journal, state, cancelled, server)
+                    if server.attention:
+                        break
+                # Never switch a loaded work session in place to/from read-only repair.
+                if readonly != (state["status"] == "repair"):
+                    break
+            server.stage = "shutdown"
         if terminal:
             state["status"] = terminal
         state.pop("pid", None)
         state.pop("last_error", None)
         journal.save(state)
-        # Repair in a new read-only server on the same thread, before sleep.
-        if state["wake"] and state["status"] == "repair":
-            journal.event(state, "repair_needed")
-            continue
-        journal.event(state, "waiting" if state["wake"] else state["status"], wake=state["wake"])
-        report(state["status"], state.get("reason", ""),
-               "waiting until " + str(state["wake"]) if state["wake"] else "")
-        if state["status"] == "blocked":
-            raise RuntimeError(state.get("reason") or str(state["progress"]["blockers"]))
-        if once or terminal:
+        if server.attention:
+            report("Review the native request and resume this run:", run)
+            return
+        if terminal or state["status"] == "blocked" or (once and not immediate):
+            announce()
+            if state["status"] == "blocked":
+                raise RuntimeError(state.get("reason") or str(state["progress"]["blockers"]))
             return

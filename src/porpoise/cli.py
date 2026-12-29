@@ -47,7 +47,9 @@ def parse_args():
 
 def run(args):
     if args.command == "quota":
-        with Native(Path.cwd()) as server:
+        native = Native(Path.cwd())
+        native.report = lambda *parts: print(*parts, file=sys.stderr, flush=True)
+        with native as server:
             print(json.dumps(server.limits()))
         return
     journal = Journal(args.project)

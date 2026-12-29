@@ -1,7 +1,7 @@
 """Recorded protocol shapes, simulated timing and account readings. No live work."""
 from pathlib import Path
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, patch, call
 
 from porpoise.native import CompactFailure, Native, PauseViolation, UserStopped
 
@@ -45,6 +45,40 @@ class NativeTests(unittest.TestCase):
         self.server = Native(Path.cwd())
         self.server.send = Mock()
         self.started = Mock()
+        self.active = patch("porpoise.native.active_turns", return_value={})
+        self.scans = self.active.start()
+        self.addCleanup(self.active.stop)
+
+    def test_requests_are_answered_without_grants(self):
+        self.server.report = Mock()
+        for method, result in (
+            ("item/commandExecution/requestApproval", {"decision": "decline"}),
+            ("item/fileChange/requestApproval", {"decision": "decline"}),
+            ("item/permissions/requestApproval", {"permissions": {}, "scope": "turn"}),
+            ("mcpServer/elicitation/request", {"action": "decline", "content": None}),
+        ):
+            self.server.handle_request(dict(method=method, id=33))
+            self.server.send.assert_called_with(id=33, result=result)
+            self.assertEqual(self.server.attention, method)
+        self.server.handle_request(dict(method="unknown", id=41))
+        self.assertIn("error", self.server.send.call_args.kwargs)
+
+    @patch("porpoise.native.subprocess.run")
+    @patch("porpoise.native.os.killpg")
+    @patch("porpoise.native.time.sleep")
+    def test_cleanup_keeps_primary_error_and_checks_three_times(self, sleep, group, ps):
+        self.server.proc = Mock(pid=42)
+        self.server.proc.wait.return_value = 0
+        self.server.report = Mock()
+        self.server.output_closed.set()
+        ps.return_value.stdout = "42 44 1 S example"
+        error = RuntimeError("collect failed")
+        self.server.__exit__(RuntimeError, error, None)
+        self.assertEqual(str(error), "collect failed")
+        self.assertIn("unconfirmed", str(error.cleanup))
+        self.server.proc.stdin.close.assert_called_once()
+        self.assertEqual(group.call_args_list, [call(42, 0)] * 4)
+        self.assertEqual(sleep.call_args_list, [call(60)] * 3)
 
     def test_pinned_thread_settings(self):
         response = dict(thread=dict(id="parent", ephemeral=False, turns=[]),
@@ -53,13 +87,20 @@ class NativeTests(unittest.TestCase):
                         sandbox=dict(type="workspaceWrite", networkAccess=False,
                                      writableRoots=[], excludeTmpdirEnvVar=True,
                                      excludeSlashTmp=True))
-        self.server.call = Mock(return_value=response)
+        def settings(method, **params):
+            if method == "thread/loaded/list":
+                return dict(data=[])
+            if method == "thread/start":
+                self.assertNotIn("sandbox", params)
+                self.assertNotIn("approvalPolicy", params)
+            return dict(response, thread=dict(response["thread"], ephemeral=params.get("ephemeral", False)))
+        self.server.call = Mock(side_effect=settings)
         for previous in (None, "parent"):
             self.assertEqual(self.server.open(previous, None if not previous else "selected",
                                               "high"), ("parent", "selected"))
             config = self.server.call.call_args.kwargs["config"]
             self.assertEqual(config["model_reasoning_effort"], "high")
-            self.assertEqual(config["agents.max_depth"], 1)
+            self.assertEqual(config, {"agents.max_depth": 1, "model_reasoning_effort": "high"})
         for model, effort in (("other", "high"), ("selected", "medium")):
             with self.assertRaisesRegex(RuntimeError, "mismatch"):
                 self.server.open("parent", model, effort)
@@ -104,9 +145,8 @@ class NativeTests(unittest.TestCase):
                          ("t", None, "unavailable"))
         self.assertEqual(self.server.send.call_count, 3)
 
-    def test_post_pause_dispatch_is_rejected_after_drain(self):
-        with self.assertRaisesRegex(RuntimeError, "dispatched"):
-            self.work(None, dict(id=2, error=dict(code=-32001, message="overload")),
+    def test_post_pause_dispatch_is_collected(self):
+        self.work(None, dict(id=2, error=dict(code=-32001, message="overload")),
                       dict(id=3, result=dict(turnId="t")), WORKER, DONE)
 
     def signals(self):
@@ -129,10 +169,9 @@ class NativeTests(unittest.TestCase):
         self.assertEqual(self.signals(), ["DRAIN", "PAUSE"])
         self.assertEqual(self.server.stop_snapshot, limits(49, 5))
 
-    def test_reactivation_after_drain_without_ack_is_a_violation(self):
+    def test_interaction_after_drain_without_ack_is_not_dispatch(self):
         with patch("porpoise.native.quota.parse", return_value=limits(60)):
-            with self.assertRaises(PauseViolation):
-                self.work(WORKER, worker("completed"), None, dict(id=2),
+            self.work(WORKER, worker("completed"), None, dict(id=2),
                           worker("interacted"), worker("completed"), DONE)
 
     def test_message_in_flight_at_worker_completion_is_not_reactivation(self):
@@ -151,21 +190,30 @@ class NativeTests(unittest.TestCase):
     def test_escalation_interrupts_only_confirmed_active_worker(self):
         paused = worker("started", "paused")
         idle = worker("started", "idle")
-        active = dict(id=5, result=dict(data=[dict(id="child-turn", status="inProgress")]))
-        stopped = dict(id=6, result=dict(data=[dict(id="idle-turn", status="completed")]))
+        self.scans.side_effect = [{"child": "child-turn"}, {}]
         with patch("porpoise.native.quota.parse", return_value=limits(80, 5)):
             self.work(WORKER, paused, idle, None, dict(id=2), ack(3), worker("completed", "paused"),
-                      None, ack(4), None, active, stopped, dict(id=7, result={}), DONE)
+                      None, ack(4), None, dict(id=5, result={}), DONE)
         self.assertEqual(self.signals(), ["PAUSE", "ESCALATE"])
-        self.assertEqual(self.server.forced, {"child"})
-        self.server.send.assert_called_with(id=7, method="turn/interrupt",
+        self.server.send.assert_called_with(id=5, method="turn/interrupt",
                                             params=dict(threadId="child", turnId="child-turn"))
+
+    @patch("porpoise.native.PAUSE_GRACE", 2)
+    @patch("porpoise.native.ESCALATE_GRACE", 2)
+    def test_idle_supervisor_does_not_reset_deadline(self):
+        self.scans.side_effect = [{"deep": "t2"}] * 3 + [{}]
+        with patch("porpoise.native.quota.parse", return_value=limits(10)):
+            self.work(WORKER, None, dict(id=2), ack(3), DONE, None, None, None)
+        self.assertEqual(self.signals(), ["PAUSE"])
+        self.assertTrue(self.server.late)
+        self.server.send.assert_called_with(id=4, method="turn/interrupt",
+                                            params=dict(threadId="deep", turnId="t2"))
 
     @patch("porpoise.native.PAUSE_GRACE", 2)
     def test_supervisor_interrupt_receipt(self):
         with patch("porpoise.native.quota.parse", return_value=limits(50)):
             self.work(WORKER, None, dict(id=2), ack(3), None, ack(4), worker("interrupted"), DONE)
-        self.assertEqual(self.server.forced, {"child"})
+        self.assertIn("child", self.scans.call_args.args[-1])
         self.assertEqual(self.signals(), ["PAUSE", "ESCALATE"])
 
     @patch("porpoise.native.PAUSE_GRACE", 2)
@@ -173,11 +221,16 @@ class NativeTests(unittest.TestCase):
     @patch("porpoise.native.INTERRUPT_GRACE", 2)
     @patch("porpoise.native.VERIFY_GRACE", 2)
     def test_stalled_supervisor_does_not_wait_forever_or_claim_success(self):
+        self.server.turn_active = Mock(return_value=True)
         with self.assertRaisesRegex(PauseViolation, "unconfirmed"):
             self.work(None, dict(id=2, error={}), ack(3), None, ack(4), None, None,
                       dict(id=5, result={}), None)
         self.server.send.assert_called_with(id=5, method="turn/interrupt",
                                             params=dict(threadId="parent", turnId="t"))
+
+    def test_never_interrupt_changed_supervisor_turn(self):
+        self.server.call = Mock(return_value=dict(data=[dict(id="other", status="inProgress")]))
+        self.assertFalse(self.server.turn_active("parent", "t"))
 
     def test_cancellation_before_and_during_dispatch(self):
         self.server.cancelled = lambda: True

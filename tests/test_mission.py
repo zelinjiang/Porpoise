@@ -10,6 +10,7 @@ from unittest.mock import call, patch
 from porpoise import cli, mission
 from porpoise.journal import Journal
 from porpoise.native import CompactFailure
+from porpoise.members import active_turns
 
 
 def snapshot(five):
@@ -35,19 +36,21 @@ class MissionTest(unittest.TestCase):
         self.threads = {}
         self.steps = []
         self.total = 71
-        self.paused = dict(workers=[], uncertain=[], status="paused", completed=[], decisions=[], superseded=[],
+        self.paused = dict(uncertain=[], status="paused", completed=[], decisions=[], superseded=[],
                            unfinished=[dict(id="draft", owner="writer", summary="finish")],
                            blockers=[], next="finish", evidence=[], artifacts=["draft"])
         self.patch(patch.dict(os.environ, PORPOISE_HOME=str(root / "state")))
         self.patch(patch("porpoise.cli.report"))
         self.sleep = self.patch(patch("porpoise.mission.time.sleep"))
-        self.patch(patch("porpoise.mission.time.time", return_value=500))
+        self.clock = self.patch(patch("porpoise.mission.time.time", return_value=500))
+        self.sleep.side_effect = lambda delay: setattr(self.clock, "return_value", self.clock.return_value + delay)
         self.server = self.patch(patch("porpoise.mission.Native")).return_value.__enter__.return_value
+        self.server.session = None
+        self.server.attention = None
         self.server.proc.pid = 9999999
         self.server.project = self.project
         self.server.call.side_effect = self.read
         self.server.stop_snapshot = None
-        self.server.forced = set()
         self.server.open.side_effect = self.open
         self.server.limits.return_value = snapshot(80)
         self.server.work.side_effect = self.work
@@ -73,6 +76,9 @@ class MissionTest(unittest.TestCase):
         self.invoke("resume", self.project, self.run_id, "--once")
 
     def read(self, method, **params):
+        if method == "thread/list":
+            return dict(data=[v for v in self.threads.values()
+                              if v["parentThreadId"] == params["ancestorThreadId"]])
         if method == "thread/loaded/list":
             return dict(data=[], nextCursor=None)
         if method == "thread/turns/list":
@@ -97,14 +103,8 @@ class MissionTest(unittest.TestCase):
         items = []
         result = self.steps.pop(0)
         if result == "done":
-            self.thread("verifier", tid)
-            self.threads["verifier"]["turns"].append(dict(
-                id="v", status="completed", items=[answer("PASS\nread draft")]))
-            items = [dict(type="subAgentActivity", kind=k, agentPath="/root/verify",
-                          agentThreadId="verifier") for k in ("started", "completed")]
             result = dict(self.paused, status="done", unfinished=[], next="",
-                          completed=self.paused["unfinished"], evidence=["read"],
-                          workers=[dict(name="verify", task="check", status="completed")])
+                          completed=self.paused["unfinished"])
         else:
             (self.project / "draft").write_text("saved")
         items.append(answer(json.dumps(result)))
@@ -217,14 +217,73 @@ class MissionTest(unittest.TestCase):
             self.resume()
         self.server.work.assert_called_once()
 
-    def test_verifier_variants_and_false_positives(self):
-        self.thread("v", "p")
-        state = dict(workers={"v": dict(turn="vt", path="/root/verify_2", parent="p")})
-        for prefix in ("PASS ", "PASS. ", "PASS:\n", "PASS\n\n", "FAIL ", "PASSING ", "PASS"):
-            text = prefix + "saw saved bytes" if prefix != "PASS" else prefix
-            self.threads["v"]["turns"] = [dict(id="vt", status="completed", items=[answer(text)])]
-            self.assertEqual(mission.verifier(self.server, state, "v"),
-                             prefix in ("PASS ", "PASS. ", "PASS:\n", "PASS\n\n"))
+    def test_reuse_through_reset(self):
+        self.steps = [self.paused, "done"]
+        self.server.limits.side_effect = [snapshot(80), snapshot(10), snapshot(80)]
+        self.invoke("start", "--project", self.project, "--prompt", self.spec)
+        self.assertEqual(self.state()["status"], "done")
+        mission.Native.assert_called_once()
+        self.assertEqual(self.server.work.call_count, 2)
+        self.assertTrue(self.server.drain_inbox.called)
+
+    def test_user_request_preserves_recoverable_state(self):
+        self.steps = [{"status": "done"}]
+        def request(*args):
+            result = self.work(*args)
+            self.server.attention = "item/fileChange/requestApproval"
+            self.server.event("user_required", request=self.server.attention)
+            return result
+        self.server.work.side_effect = request
+        self.start()
+        self.assertEqual(self.state()["status"], "repair")
+        self.assertIsNone(self.state()["progress"])
+        self.server.work.assert_called_once()
+
+    def test_closing_resume_only_checks_old_group(self):
+        self.steps = [{"status": "done"}]
+        mission.Native.return_value.__exit__.side_effect = RuntimeError("cleanup pending")
+        with self.assertRaisesRegex(RuntimeError, "cleanup pending"):
+            self.start()
+        self.assertEqual(self.state()["status"], "closing")
+        with patch("porpoise.mission.os.killpg", return_value=None):
+            with self.assertRaisesRegex(RuntimeError, "Prior server"):
+                self.resume()
+        with patch("porpoise.mission.os.killpg", side_effect=ProcessLookupError):
+            self.resume()
+        self.assertEqual(self.state()["status"], "done")
+        mission.Native.assert_called_once()
+        self.server.work.assert_called_once()
+
+    def test_late_worker_results_require_readonly_repair(self):
+        self.steps = [{"status": "done"}, self.paused]
+        self.server.late = True
+        self.start()
+        self.assertEqual(self.state()["status"], "repair")
+        self.assertIsNone(self.state()["progress"])
+        self.server.late = False
+        self.resume()
+        self.assertTrue(self.server.open.call_args.kwargs["readonly"])
+        self.assertEqual(self.state()["progress"], self.paused)
+
+    def test_zero_at_handoff_requires_no_immediate_reread(self):
+        self.steps = ["invalid"]
+        self.server.stop_snapshot = snapshot(0)
+        self.server.limits.side_effect = [snapshot(80)]
+        self.start()
+        self.assertEqual(self.state()["status"], "repair")
+        self.assertEqual(self.state()["wake"], 1180)
+
+    def test_wait_before_repair_at_zero(self):
+        self.steps = ["invalid", self.paused, "done"]
+        self.server.limits.side_effect = [snapshot(80), snapshot(0), snapshot(80), snapshot(80), snapshot(80)]
+        self.start()
+        state = self.state()
+        self.assertEqual((state["status"], state["wake"], state["progress"]), ("repair", 1180, None))
+        self.resume()
+        self.assertTrue(self.server.open.call_args.kwargs["readonly"])
+        self.assertEqual(self.state()["status"], "ready")
+        self.resume()
+        self.assertEqual(self.state()["status"], "done")
 
     def test_stale_after_wait_does_not_start_work(self):
         self.server.limits.side_effect = [snapshot(5), ValueError("stale"), snapshot(5)]
@@ -251,13 +310,14 @@ class MissionTest(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self.resume()
 
-    def test_no_successor_with_missing_child_completion(self):
+    def test_native_terminal_turn_suffices_without_completion_event(self):
         self.thread("p")
         item = dict(type="subAgentActivity", kind="started", agentPath="/root/w", agentThreadId="w")
         self.thread("w", "p")
         self.threads["w"]["turns"] = [dict(id="tt", status="completed", items=[])]
-        with self.assertRaisesRegex(RuntimeError, "Unreconciled"):
-            mission.collect(self.server, dict(supervisor="p", workers={}), dict(items=[item]))
+        state = dict(supervisor="p", workers={})
+        mission.collect(self.server, state, dict(items=[item]))
+        self.assertEqual(state["workers"]["w"]["turn"], "tt")
 
     def test_custom_reserve_prevents_first_turn(self):
         self.server.limits.return_value = snapshot(50)
@@ -265,16 +325,11 @@ class MissionTest(unittest.TestCase):
         self.assertEqual(self.state()["wake"], 1180)
         self.server.open.assert_not_called()
 
-    def test_unverified_completion_requires_fresh_check(self):
-        proposed = dict(self.paused, status="done", unfinished=[], next="",
-                        completed=self.paused["unfinished"], evidence=["claimed"])
-        self.steps = [proposed]
+    def test_explicit_completion_needs_no_verifier(self):
+        self.steps = [{"status": "done"}]
         self.start()
-        state = self.state()
-        self.assertEqual(state["status"], "ready")
-        self.assertEqual(state["progress"]["completed"], proposed["completed"])
-        self.assertIn("reverify", state["progress"]["next"])
-        self.assertTrue(state["progress"]["unfinished"])
+        self.assertEqual(self.state()["status"], "done")
+        self.server.work.assert_called_once()
 
     def test_definite_failure_retry_then_success(self):
         outcomes = iter([CompactFailure("overload", True), None])
@@ -391,8 +446,11 @@ class MissionTest(unittest.TestCase):
         mission.collect(self.server, state, again)
         self.assertEqual(state["workers"]["one"]["turn"], "fix")
         state["window"] = 2000
-        with self.assertRaisesRegex(RuntimeError, "cross-window"):
-            mission.collect(self.server, state, again)
+        mission.collect(self.server, state, again)
+        self.assertFalse(state.get("late"))
+        self.threads["one"]["turns"].append(dict(id="late", status="completed", items=[]))
+        mission.collect(self.server, state, again)
+        self.assertTrue(state["late"])
 
     def collect_child_activity(self, event, parent="p"):
         self.thread("north", parent)
@@ -411,21 +469,43 @@ class MissionTest(unittest.TestCase):
         self.assertEqual(state["batch"], ["north"])
         self.assertEqual(state["workers"]["north"]["turn"], "nt")
 
-    def test_child_activity_still_rejects_delegation_and_unknown_targets(self):
-        for kind, target, path in (("started", "other", "/root/north/helper"),
-                                   ("started", "p", "/root"),
-                                   ("interacted", "other", "/root"),
-                                   ("interacted", "p", "/root/other"),
-                                   ("unknown", "p", "/root")):
-            with self.subTest(kind=kind, target=target, path=path):
-                with self.assertRaisesRegex(RuntimeError, "Nested delegation"):
-                    self.collect_child_activity(dict(type="subAgentActivity", kind=kind,
-                                                     agentThreadId=target, agentPath=path))
+    def test_sibling_messages_and_deep_member_with_unrelated_root(self):
+        self.thread("other")
+        self.thread("sibling", "p")
+        self.thread("nested", "north")
+        for tid in ("sibling", "nested"):
+            self.threads[tid]["turns"] = [dict(id=tid, status="completed", items=[])]
+        original = self.read
+        self.server.call.side_effect = lambda method, **kw: (
+            dict(data=["nested", "other"]) if method == "thread/loaded/list" else original(method, **kw))
+        state = self.collect_child_activity(dict(type="subAgentActivity", kind="interacted",
+                                                 agentThreadId="sibling", agentPath="/root/sibling"))
+        self.assertEqual(set(state["workers"]), {"sibling", "nested", "north"})
+        self.assertEqual(state["workers"]["nested"]["parent"], "north")
+
+    def test_paginated_tree_only_targets_confirmed_active_turns(self):
+        for tid, parent in (("a", "p"), ("b", "a"), ("unrelated", None)):
+            self.thread(tid, parent)
+            self.threads[tid]["turns"] = [dict(id=tid+"-turn", status="inProgress")]
+            self.threads[tid]["status"]["type"] = "active"
+        self.threads["a"]["status"]["type"] = "notLoaded"
+        def paged(method, **kw):
+            if method == "thread/list":
+                self.assertEqual(kw["ancestorThreadId"], "p")
+                if kw["cursor"] is None:
+                    return dict(data=[self.threads["a"]], nextCursor="second")
+                return dict(data=[self.threads["b"]])
+            if method == "thread/loaded/list":
+                return dict(data=["unrelated"])
+            return self.read(method, **kw)
+        self.server.call.side_effect = paged
+        self.assertEqual(active_turns(self.server, "p", set()), {"a": None, "b": "b-turn"})
 
     def test_child_interaction_does_not_establish_parentage(self):
         event = dict(type="subAgentActivity", kind="interacted", agentThreadId="p",
                      agentPath="/root")
-        with self.assertRaisesRegex(RuntimeError, "Wrong thread or project"):
+        self.thread("other")
+        with self.assertRaisesRegex(RuntimeError, "Conflicting native parentage"):
             self.collect_child_activity(event, parent="other")
 
     def test_native_interruption_requires_uncertain_handoff(self):
@@ -436,11 +516,10 @@ class MissionTest(unittest.TestCase):
         mission.collect(self.server, state, dict(items=[item]))
         self.assertEqual(state["forced"], ["w"])
         (self.project / "draft").write_text("partial")
-        record = dict(name="w", task="draft", status="completed")
-        result = dict(self.paused, workers=[record])
+        result = dict(self.paused, status="done", unfinished=[], next="")
         with self.assertRaisesRegex(RuntimeError, "Interrupted work"):
             mission.accept(self.server, state, dict(items=[answer(json.dumps(result))]))
-        record["status"] = "interrupted"
+        result = self.paused
         result["uncertain"] = ["Check partial draft"]
         mission.accept(self.server, state, dict(items=[answer(json.dumps(result))]))
         self.assertEqual(state["progress"]["unfinished"], self.paused["unfinished"])
@@ -553,7 +632,7 @@ class MissionTest(unittest.TestCase):
         self.server.work.assert_called_once()
         self.server.compact.assert_not_called()
 
-    def test_initial_and_effective_decisions_survive_update(self):
+    def test_contract_and_latest_decisions_survive_update(self):
         self.steps = [dict(self.paused, decisions=["Keep one line"]),
                       dict(self.paused, decisions=["Keep two lines"], superseded=["Keep one line"])]
         self.start()
@@ -561,5 +640,5 @@ class MissionTest(unittest.TestCase):
         self.resume()
         updated = self.state()
         self.assertEqual(updated["contract"], original["contract"])
-        self.assertEqual(updated["initial_decisions"], ["Keep one line"])
+        self.assertNotIn("initial_decisions", updated)
         self.assertEqual(updated["progress"]["decisions"], ["Keep two lines"])

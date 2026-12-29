@@ -2,9 +2,11 @@
 import json
 import os
 import queue
+import subprocess
 import time
 
 from . import quota
+from .members import active_turns, pages
 from .server import Server, require
 
 
@@ -15,9 +17,9 @@ INTERRUPT_GRACE = 120
 VERIFY_GRACE = 30
 
 DRAIN = (
-    "DRAIN now. Do not start or reactivate any workers, including verifiers. "
+    "DRAIN now. Do not start or reactivate any workers. "
     "Let current workers finish naturally. As soon as they finish, reconcile "
-    "and end this turn with the checkpoint. Use done only if already verified, "
+    "and end this turn with the checkpoint. Use done only if complete, "
     "otherwise paused. Do not wait for the reserve or reset."
 )
 PAUSE = (
@@ -51,11 +53,11 @@ class _Shutdown:
         self.phase = self.instruction = None
         self.deadline = self.retry = float("inf")
         self.steers = set()
-        self.checks = {}
+        self.interrupts = set()
         self.active = set()
-        self.finished = set()
-        self.possible_restart = set()
-        self.violation = self.stopped = False
+        self.known = set()
+        self.ended = self.stopped = False
+        self.scan = float("inf")
         self.supervisor_interrupt = False
 
     def begin(self, phase, snapshot=None):
@@ -73,31 +75,49 @@ class _Shutdown:
         self.server.event(self.phase, active=len(self.active), snapshot=snapshot)
         self.instruction = text
         self.steers.clear()
-        self.retry = 0
+        self.retry = float("inf") if self.ended else 0
+
+    def inspect(self):
+        active = active_turns(self.server, self.tid, self.known)
+        self.active = set(active)
+        self.known.update(active)
+        if self.phase in ("interrupt", "verify"):
+            for child, turn in active.items():
+                if turn and (child, turn) not in self.interrupts:
+                    self.interrupts.add((child, turn))
+                    self.server.event("worker_interrupt", child=child, turn=turn)
+                    self.server._request("turn/interrupt", threadId=child, turnId=turn)
+        self.scan = time.monotonic() + 2
 
     def tick(self, now):
         if now >= self.deadline:
             if self.phase == "drain":
                 self.begin("pause")
             elif self.phase == "pause":
-                self.phase, self.deadline = "escalate", now + ESCALATE_GRACE
+                self.phase = "escalate"
+                self.deadline += ESCALATE_GRACE
                 self.signal(ESCALATE)
             elif self.phase == "escalate":
-                self.phase, self.deadline = "interrupt", now + INTERRUPT_GRACE
+                self.phase = "interrupt"
+                self.deadline += INTERRUPT_GRACE
                 self.retry = float("inf")
-                # Never interrupt a worker based on a stale start notification.
-                for child in sorted(self.active):
-                    seq = self.server._request("thread/turns/list", threadId=child,
-                                               sortDirection="desc", limit=1, itemsView="notLoaded")
-                    self.checks[seq] = child
+                self.scan = now
             elif self.phase == "interrupt":
-                self.phase, self.deadline = "verify", now + VERIFY_GRACE
-                self.server.event("supervisor_interrupt")
-                self.server._request("turn/interrupt", threadId=self.tid, turnId=self.turn)
-                self.supervisor_interrupt = True
+                self.phase = "verify"
+                self.deadline += VERIFY_GRACE
+                if not self.ended and self.server.turn_active(self.tid, self.turn):
+                    self.server.event("supervisor_interrupt")
+                    self.server._request("turn/interrupt", threadId=self.tid, turnId=self.turn)
+                    self.supervisor_interrupt = True
             else:
-                raise PauseViolation("Supervisor shutdown unconfirmed after interrupt")
-        if now >= self.retry:
+                self.inspect()
+                if not self.ended or self.active:
+                    raise PauseViolation("Shutdown unconfirmed after interrupt")
+        if now >= self.scan:
+            self.inspect()
+        if self.ended:
+            self.retry = float("inf")
+        elif now >= self.retry:
             self.steers.add(self.server._request(
                 "turn/steer", threadId=self.tid, expectedTurnId=self.turn,
                 input=[dict(type="text", text=self.instruction)]))
@@ -111,44 +131,16 @@ class _Shutdown:
                 self.server.event("steer_confirmed", phase=self.phase)
             else:
                 self.server.event("steer_unconfirmed", phase=self.phase)
-        elif seq in self.checks:
-            child = self.checks.pop(seq)
-            latest = (msg.get("result") or {}).get("data", [])
-            if child in self.active and latest and latest[0]["status"] == "inProgress":
-                self.server.forced.add(child)
-                self.server.event("worker_interrupt", child=child)
-                self.server._request("turn/interrupt", threadId=child, turnId=latest[0]["id"])
 
     def worker(self, item):
-        if item["type"] == "collabAgentToolCall" and item["status"] == "completed":
-            if self.phase and item["tool"] in ("spawnAgent", "resumeAgent", "followupTask"):
-                self.violation = True
-            return
-        if item["type"] != "subAgentActivity":
+        if item["type"] != "subAgentActivity" or item["kind"] == "interacted":
             return
         kind, child = item["kind"], item["agentThreadId"]
         if kind == "started":
-            if self.phase:
-                self.violation = True
+            self.known.add(child)
             self.active.add(child)
-            self.finished.discard(child)
-        elif kind == "interacted" and child in self.finished:
-            # A send_message can race a completion. Only a new turn or
-            # second terminal event demonstrates actual reactivation.
-            if self.phase:
-                self.possible_restart.add(child)
-            self.active.add(child)
-            self.finished.discard(child)
         elif kind in ("completed", "interrupted"):
-            if child in self.possible_restart:
-                self.violation = True
             self.active.discard(child)
-            self.finished.add(child)
-            if kind == "interrupted":
-                self.server.forced.add(child)
-                self.server.event("worker_interrupted", child=child)
-        if self.violation:
-            self.begin("pause")
 
 
 class _Context:
@@ -213,18 +205,68 @@ class Native(Server):
         pass
 
     def close(self):
-        # The server inherits the run lock. Leave it held if shutdown takes too long.
-        self.proc.stdin.close()
-        code = self.proc.wait(timeout=30)
-        self.proc.stdout.close()
-        require(code == 0, "Unclean App Server exit")
-        for _ in range(50):
+        self.report("Finishing server cleanup. Keep the terminal open and Porpoise running.")
+        try:
+            self.proc.stdin.close()
+        except BrokenPipeError:
+            pass
+        for attempt in range(4):
             try:
-                os.killpg(self.proc.pid, 0)
-            except ProcessLookupError:
-                return
-            time.sleep(0.1)
-        raise RuntimeError("App Server process group still exists")
+                code = self.proc.wait(timeout=30 if attempt == 0 else 0)
+            except subprocess.TimeoutExpired:
+                code = None
+            if code is not None:
+                try:
+                    os.killpg(self.proc.pid, 0)
+                except ProcessLookupError:
+                    self.proc.stdout.close()
+                    if code != 0:
+                        self.event("unclean_exit", pid=self.proc.pid, exit_code=code)
+                        self.report("Server exited with code", code, "and its group is gone.")
+                    return
+            if attempt < 3:
+                self.report(f"Cleanup pending. Keep Porpoise running. Check {attempt+1}/3 in one minute.")
+                # The reader signals EOF on the last writer closing. It is
+                # only a wake-up hint, not evidence that the group is gone.
+                if self.output_closed.is_set():
+                    time.sleep(60)
+                else:
+                    self.output_closed.wait(60)
+        members = []
+        try:
+            ps = subprocess.run(["ps", "-axo", "pgid=,pid=,ppid=,state=,ucomm="],
+                                capture_output=True, text=True, timeout=3)
+            members = [line.strip()[:120] for line in ps.stdout.splitlines()
+                       if line.split()[:1] == [str(self.proc.pid)]]
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        self.event("cleanup_unconfirmed", pid=self.proc.pid, exit_code=code,
+                   observed=len(members), members=members[:8])
+        raise RuntimeError(f"Server group {self.proc.pid} exit unconfirmed (exit code {code}). "
+                           "Check the run log. Resume after the group exits. Do not kill unknown processes.")
+
+    def handle_request(self, msg):
+        method = msg["method"]
+        if method in ("item/commandExecution/requestApproval", "item/fileChange/requestApproval"):
+            self.send(id=msg["id"], result={"decision": "decline"})
+        elif method == "item/permissions/requestApproval":
+            self.send(id=msg["id"], result={"permissions": {}, "scope": "turn"})
+        elif method == "mcpServer/elicitation/request":
+            self.send(id=msg["id"], result={"action": "decline", "content": None})
+        elif method in ("item/tool/requestUserInput", "tool/requestUserInput"):
+            self.send(id=msg["id"], error={"code": -32000, "message": "User input required"})
+        else:
+            self.send(id=msg["id"], error={"code": -32601, "message": "Requires user intervention"})
+        self.attention = method[:120]
+        self.event("user_required", request=self.attention, thread=(msg.get("params") or {}).get("threadId"))
+        self.report("User action required:", self.attention,
+                    "No authorization granted. Review the native thread before resuming.")
+
+    def drain_inbox(self):
+        while not self.inbox.empty():
+            self.receive(0)
+        if self.proc.poll() is not None:
+            raise ConnectionError("Idle server exited")
 
     def _request(self, method, **params):
         self.seq += 1
@@ -241,7 +283,9 @@ class Native(Server):
         if not line:
             raise ConnectionError("App Server disconnected")
         msg = json.loads(line)
-        require(not ("method" in msg and "id" in msg), "Unexpected server request")
+        if "method" in msg and "id" in msg:
+            self.handle_request(msg)
+            return {}
         return msg
 
     def call(self, method, **params):
@@ -253,41 +297,68 @@ class Native(Server):
                 if "error" in msg:
                     raise RuntimeError(msg["error"]["message"][:240])
                 return msg["result"]
+            if self.monitoring and ("id" in msg or msg.get("method") in (
+                    "turn/completed", "item/started", "item/completed", "thread/tokenUsage/updated")):
+                self.deferred.append(msg)
         raise TimeoutError("App Server timeout")
 
+    def turn_active(self, tid, turn):
+        latest = self.call("thread/turns/list", threadId=tid, sortDirection="desc",
+                           limit=1, itemsView="notLoaded")["data"]
+        return bool(latest and latest[0]["id"] == turn and latest[0]["status"] == "inProgress")
+
     def open(self, previous, model, effort, readonly=False):
-        config = {"agents.max_depth": 1,
-                  "model_reasoning_effort": effort,
-                  "sandbox_workspace_write.network_access": False,
-                  "sandbox_workspace_write.writable_roots": [],
-                  "sandbox_workspace_write.exclude_tmpdir_env_var": True,
-                  "sandbox_workspace_write.exclude_slash_tmp": True}
-        options = dict(cwd=str(self.project), approvalPolicy="never",
-                       sandbox="read-only" if readonly else "workspace-write", config=config)
+        key = (previous, model, effort, readonly)
+        if previous and self.session == key and previous in pages(self, "thread/loaded/list"):
+            return previous, model
+        options = dict(cwd=str(self.project), config={"agents.max_depth": 1,
+                                                       "model_reasoning_effort": effort})
         if model:
             options["model"] = model
+        expected = None
+        if readonly:
+            options.update(sandbox="read-only", approvalPolicy="never")
+        elif previous:
+            # A resume can replay a previous repair's read-only/never policy.
+            # Resolve today's native project policy without submitting a turn.
+            defaults = self.call("thread/start", ephemeral=True, **options)
+            expected = defaults["sandbox"]
+            self.policy_thread = defaults["thread"]["id"]
+            mode = {"workspaceWrite": "workspace-write", "readOnly": "read-only"}.get(expected["type"])
+            require(mode and defaults["thread"]["ephemeral"], "Cannot confirm native project permissions")
+            self.call("thread/unsubscribe", threadId=self.policy_thread)
+            options.update(sandbox=mode, approvalPolicy=defaults["approvalPolicy"])
         if previous:
             start = self.call("thread/resume", threadId=previous, excludeTurns=True, **options)
         else:
             start = self.call("thread/start", ephemeral=False, **options)
         thread, sandbox = start["thread"], start["sandbox"]
-        require(not thread["ephemeral"] and start["cwd"] == str(self.project)
-                and start["approvalPolicy"] == "never", "Unexpected session settings")
+        require(not thread["ephemeral"] and start["cwd"] == str(self.project), "Unexpected session settings")
         require(thread["id"] == previous if previous else not thread["turns"], "Unexpected history")
-        require(not sandbox.get("networkAccess"), "Unexpected network access")
+        require(sandbox["type"] in ("workspaceWrite", "readOnly"), "Unsupported native sandbox")
         if readonly:
-            require(sandbox["type"] == "readOnly", "Expected read-only checkpoint repair")
-        else:
-            require(sandbox["type"] == "workspaceWrite" and not sandbox.get("writableRoots")
-                    and sandbox.get("excludeTmpdirEnvVar") and sandbox.get("excludeSlashTmp"),
-                    "Unexpected workspace sandbox")
+            require(sandbox["type"] == "readOnly" and not sandbox.get("networkAccess")
+                    and start["approvalPolicy"] == "never", "Expected read-only checkpoint repair")
+        elif expected is not None:
+            require(sandbox == expected and start["approvalPolicy"] == options["approvalPolicy"],
+                    "Resumed permissions differ from native project settings")
         require(start["model"] and (not model or start["model"] == model)
                 and start.get("reasoningEffort") == effort, "Model or reasoning effort mismatch")
+        self.session = (thread["id"], start["model"], effort, readonly)
         return thread["id"], start["model"]
 
     def work(self, tid, model, effort, prompt, snapshot, reserve, on_start):
+        self.monitoring = True
+        self.late = False
+        try:
+            return self._work(tid, model, effort, prompt, snapshot, reserve, on_start)
+        finally:
+            self.monitoring = False
+            self.deferred.clear()
+
+    def _work(self, tid, model, effort, prompt, snapshot, reserve, on_start):
         self.stop_snapshot = None
-        self.forced = set()
+        require(not self.attention, "Resolve the pending native request before resuming")
         if self.cancelled():
             raise UserStopped("Stopped before dispatch")
         poll = time.monotonic() + quota.poll_seconds(snapshot, reserve)
@@ -303,6 +374,8 @@ class Native(Server):
             if self.cancelled():
                 shutdown.stopped = True
                 shutdown.begin("pause")
+            if self.attention:
+                shutdown.begin("pause")
             if now >= poll:
                 if pending is None:
                     pending = self._request("account/rateLimits/read")
@@ -314,11 +387,13 @@ class Native(Server):
                     self.event("quota_timeout")
                     shutdown.begin("pause")
             shutdown.tick(now)
-            wait = min(poll, shutdown.retry, shutdown.deadline) - now
+            if shutdown.ended and not shutdown.active:
+                break
+            wait = min(poll, shutdown.retry, shutdown.deadline, shutdown.scan) - now
             if self.cancelled is not Native.cancelled:
                 wait = min(1, wait)
             try:
-                msg = self.receive(wait)
+                msg = self.deferred.popleft() if self.deferred else self.receive(wait)
             except TimeoutError:
                 continue
             if pending is not None and msg.get("id") == pending:
@@ -347,11 +422,6 @@ class Native(Server):
                 shutdown.reply(msg)
                 continue
             method, p = msg.get("method"), msg.get("params", {})
-            if (method == "turn/started" and shutdown.phase and
-                    (p.get("threadId") in shutdown.finished or
-                     p.get("threadId") in shutdown.possible_restart)):
-                shutdown.violation = True
-                shutdown.begin("pause")
             if p.get("threadId") != tid or p.get("turnId", p.get("turn", {}).get("id")) != turn:
                 continue
             context.observe(method, p)
@@ -359,20 +429,18 @@ class Native(Server):
                 shutdown.worker(p["item"])
             if method == "turn/completed":
                 status = p["turn"]["status"]
-                if shutdown.stopped or self.cancelled() or (
-                        status == "interrupted" and not shutdown.supervisor_interrupt):
-                    raise UserStopped("Supervisor stopped by user")
-                if shutdown.violation:
-                    raise PauseViolation("New worker dispatched after stop signal")
-                if status == "interrupted":
-                    raise PauseViolation("Supervisor interrupted without a confirmed checkpoint")
-                if status == "failed":
-                    # Reconcile this exact terminal turn and partial files.
-                    # Never replay the original dispatch after a stream failure.
-                    self.event("work_failed")
-                    return turn, None, pause
-                require(status == "completed", "Unknown supervisor turn status")
-                return turn, None if context.item else context.usage, pause
+                shutdown.ended = True
+                shutdown.inspect()
+                if shutdown.active:
+                    self.late = True
+                    self.event("workers_pending", count=len(shutdown.active))
+        if shutdown.stopped or self.cancelled() or (
+                status == "interrupted" and not shutdown.supervisor_interrupt and not self.attention):
+            raise UserStopped("Supervisor stopped by user")
+        require(status in ("completed", "failed", "interrupted"), "Unknown supervisor turn status")
+        if status == "failed":
+            self.event("work_failed")
+        return turn, None if context.item or status != "completed" else context.usage, pause
 
     def compact(self, tid):
         request = self._request("thread/compact/start", threadId=tid)

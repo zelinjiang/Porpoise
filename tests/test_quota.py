@@ -26,6 +26,15 @@ class QuotaTests(unittest.TestCase):
         expected["week"]["remaining"] = 0
         self.assertEqual(quota.recheck_at(expected, 10), 3180)
 
+    def test_confirmed_exhaustion_only_allows_waiting(self):
+        data = response()
+        data["ordinaryUsageAllowed"] = False
+        data["rateLimits"]["primary"]["usedPercent"] = 100
+        data["rateLimits"]["rateLimitReachedType"] = "rate_limit_reached"
+        snapshot = quota.parse(data, 1000)
+        self.assertTrue(quota.limited(snapshot, 0))
+        self.assertEqual(quota.recheck_at(snapshot, 10), 3180)
+
     def test_no_inferred_recovery(self):
         for allowed in (False, None, 1):
             data = response()

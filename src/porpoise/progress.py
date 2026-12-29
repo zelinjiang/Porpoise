@@ -47,15 +47,17 @@ Use a fresh task_name and fresh context (fork_turns="none" when supported) for e
 Only reuse a warm worker for an immediate correction or retest of that same unit in
 the same quota window when cheaper. Always use new workers after a quota reset.
 Give each worker its inputs, constraints, acceptance criteria, paths and stop rules.
-Workers may choose their own reasoning effort. No nested delegation or detached jobs.
+Workers may choose their own reasoning effort. No nested delegation.
+Do not start independent model work outside this supervisor's native agents.
+Before pausing, stop or safely checkpoint ongoing writes and operations.
 Save progress incrementally. Ask for the shortest sufficient receipt, such as a number
 or a conclusion with file paths, evidence, checks, blockers and remaining work.
 
 Porpoise monitors quota and saves your checkpoint. Never poll or wait for quota.
 Stage signals apply to this turn only. Keep transient quota readings and stage
 instructions out of durable decisions. A later normal work turn authorizes resumption.
-On DRAIN stop all new dispatch, including follow-ups and verification. Let active
-workers finish naturally. As soon as all are idle return done if already verified,
+On DRAIN stop all new dispatch, including follow-ups. Let active
+workers finish naturally. As soon as all are idle return done if complete,
 otherwise paused. Do not wait for PAUSE.
 On PAUSE stop dispatch immediately and relay PAUSE via send_message to EVERY active
 worker. Have each save safe partial results, report confirmed progress and remaining
@@ -64,40 +66,23 @@ still active. Record interrupted work as unfinished and uncertain pending inspec
 Never end with active workers. Reconcile receipts and return promptly.
 
 During normal work return continue at a meaningful milestone if more work remains.
-Before done, the LAST worker must be a fresh independent read-only verifier named
-verify_<suffix>. Give it the original contract, effective updates and paths. Ask it
-to check every criterion independently and begin its final answer with PASS followed
-by concrete evidence only if all pass. Include its findings in evidence. Resolve
-failures and seek a fresh check before declaring done."""
+You decide completion and any checks according to the user's requirements.
+Report done only when the task is complete and no unresolved work remains."""
 
-_REPAIR = """Read-only checkpoint repair. Reconstruct the preceding work turn's checkpoint
-from its latest attempt, user updates, worker results and files. Report that work turn's
-workers, including interrupted ones. Do not dispatch, message workers, rerun tasks,
-modify files or perform new verification. Preserve DRAIN or PAUSE. Report done only
-if the latest work already ended with an independent verifier's documented PASS.
-Keep unverified work unfinished and uncertain. Block only if unable to reconcile."""
+_REPAIR = """Read-only checkpoint repair. Reconstruct the latest state from the preceding
+work turn, user updates, worker results and files. Do not dispatch, message workers,
+rerun tasks, modify files or perform new verification. Preserve DRAIN or PAUSE.
+Do not infer done without an explicit completion decision from the supervisor.
+Keep interrupted or unclear work unfinished until reconciled. Block only if unable to reconcile."""
 
-_FORMAT = """Reply only with one compact raw JSON object, no fences or transcript:
-{"status":"continue","decisions":[],"superseded":[],"completed":[],
-"unfinished":[{"id":"task-id","owner":"supervisor","summary":"progress and remaining work"}],
-"workers":[{"name":"task_name","task":"assignment","status":"completed"}],"uncertain":[],
-"artifacts":[],"evidence":[],"blockers":[],"next":"specific next action"}
-Use this exact shape. List each native worker of THIS work turn once in workers,
-including verifiers, using its short task_name, assignment and final status
-(completed, partial, interrupted or uncertain). Use [] if none. Explain interrupted
-or uncertain results and what needs checking in uncertain. Both completed and
-unfinished contain objects with unique stable string id,
-owner and summary. Copy completed entries unchanged. Keep every unfinished id until
-moved to completed with its outcome (record discarded plans explicitly). Include all
-unfinished work and its owner, including pending verification. All other lists contain
-nonempty strings. Keep effective decisions in decisions, moving obsolete ones verbatim
-to superseded. Retain previous superseded decisions and artifact paths. If a user
-update removes a file, record its path in superseded instead. List durable
-outputs and partial results as existing project-relative files in artifacts. Summarize
-checks in evidence. Status is continue, paused, blocked or done. Only blocked has
-blockers, which must explain what prevents progress. Only done has no unfinished tasks
-and next set to the empty string. Done requires completed work, verification evidence
-and empty uncertain. Never count partial files as verified."""
+_FORMAT = """Return one compact JSON checkpoint, without a transcript:
+{"status":"continue","decisions":[],"completed":[],"unfinished":[{"id":"task-id",
+"summary":"remaining work"}],"uncertain":[],"artifacts":[],"blockers":[],"next":"next action"}
+Use done, continue, paused or blocked. Keep stable task ids where applicable.
+Summarize the latest state, including corrections, effective requirements and any
+uncertain work. Revise completed and remaining tasks as needed. No worker roster
+is needed. Include project-relative paths of relevant existing files in artifacts.
+For blocked explain the blocker. For done leave no pending or uncertain work."""
 
 
 def prompt(contract, previous, repair=False):
@@ -129,76 +114,49 @@ def digests(progress, project):
     return result
 
 
-def _tasks(entries):
-    require(isinstance(entries, list), "Expected a task list")
-    result = {}
-    for task in entries:
-        require(isinstance(task, dict) and set(task) == {"id", "owner", "summary"}
-                and all(_text(v) for v in task.values()), "Incomplete task record")
-        name = task["id"]
-        require(name.strip() == name and name not in result, "Invalid or duplicate task id")
-        result[name] = task
-    return result
-
-
-def _workers(entries, uncertain, done):
-    require(isinstance(entries, list), "Expected worker receipts")
-    names = set()
-    for worker in entries:
-        require(isinstance(worker, dict) and set(worker) == {"name", "task", "status"}
-                and _text(worker["name"]) and _text(worker["task"]), "Invalid worker receipt")
-        name, status = worker["name"], worker["status"]
-        require(name == name.strip() and "/" not in name and name not in names,
-                "Invalid or duplicate worker name")
-        names.add(name)
-        require(status in ("completed", "partial", "interrupted", "uncertain"),
-                "Invalid worker status")
-        require(status not in ("interrupted", "uncertain") or uncertain,
-                "Missing uncertainty from interrupted or unconfirmed work")
-        require(not done or status == "completed", "Incomplete worker at completion")
-
-
 def _unique_fields(pairs):
     fields = dict(pairs)
     require(len(fields) == len(pairs), "Ambiguous duplicate checkpoint field")
     return fields
 
 
-def parse(answer, project, previous):
-    """Check structure, continuity and file references. The verifier judges meaning."""
+def parse(answer, project, previous=None):
+    """Read one current handoff. Task revisions belong to the supervisor."""
     require(isinstance(answer, str) and len(answer) <= 32000, "Expected compact progress")
+    text = answer.strip()
+    if text.startswith("```") and text.endswith("```"):
+        text = text.partition("\n")[2][:-3].strip()
     try:
-        data = json.loads(answer, object_pairs_hook=_unique_fields)
-    except ValueError as exc:
-        raise RuntimeError("Expected a JSON checkpoint") from exc
-    lists = ("decisions", "superseded", "artifacts", "evidence", "blockers", "uncertain")
-    require(isinstance(data, dict) and set(data) == {
-        "status", "completed", "unfinished", "workers", "next", *lists}
-        and all(_strings(data[k]) for k in lists), "Invalid checkpoint fields")
-    status = data["status"]
-    require(status in ("continue", "paused", "blocked", "done"), "Invalid progress status")
-    require(bool(data["blockers"]) == (status == "blocked"), "Inconsistent blockers")
-    _workers(data["workers"], data["uncertain"], status == "done")
-    done = _tasks(data["completed"])
-    pending = _tasks(data["unfinished"])
-    require(not done.keys() & pending.keys(), "Task both completed and unfinished")
-    if status == "done":
-        require(done and not pending and not data["uncertain"] and data["evidence"] and data["next"] == "",
-                "Completion requires finished tasks and independent verification evidence")
+        data = json.loads(text, object_pairs_hook=_unique_fields)
+    except ValueError:
+        raise RuntimeError("Expected a JSON checkpoint") from None
+    require(isinstance(data, dict) and data.get("status") in
+            ("continue", "paused", "blocked", "done"), "Unknown checkpoint status")
+    result = {"status": data["status"]}
+    for key in ("completed", "unfinished"):
+        tasks = data.get(key, [])
+        require(isinstance(tasks, list), "Expected task list")
+        result[key] = []
+        for task in tasks:
+            if _text(task):
+                result[key].append(task)
+                continue
+            require(isinstance(task, dict) and _text(task.get("summary")), "Missing task summary")
+            result[key].append({k: task[k] for k in ("id", "summary", "owner") if _text(task.get(k))})
+    for key in ("decisions", "uncertain", "artifacts", "blockers", "evidence", "superseded"):
+        if key in data or key in ("decisions", "uncertain", "artifacts", "blockers"):
+            require(_strings(data.get(key, [])), "Invalid " + key)
+            result[key] = data.get(key, [])
+    result["next"] = data.get("next") or ""
+    require(isinstance(result["next"], str), "Invalid next action")
+    if result["status"] == "done":
+        require(not any(result[k] for k in ("unfinished", "uncertain", "blockers")),
+                "Ambiguous completion")
+    elif result["status"] == "blocked":
+        require(result["blockers"] or _text(result["next"]), "Missing blocker")
     else:
-        require(pending and _text(data["next"]), "Missing outstanding work or next action")
-
-    current, retired = set(data["decisions"]), set(data["superseded"])
-    require(not current & retired, "Conflicting decisions")
-    if previous:
-        require(all(done.get(t["id"]) == t for t in previous["completed"]),
-                "Completed work changed or lost")
-        require(all(t["id"] in done or t["id"] in pending for t in previous["unfinished"]),
-                "Unfinished work lost")
-        require(set(previous["decisions"]) <= current | retired
-                and set(previous["superseded"]) <= retired, "Decision history lost")
-        require(set(previous["artifacts"]) <= set(data["artifacts"]) | retired, "Artifact reference lost")
-    root = Path(project).resolve()
-    for name in data["artifacts"]:
-        _artifact(root, name)
-    return data
+        require(result["unfinished"] or _text(result["next"]) or result["uncertain"],
+                "Missing recovery instructions")
+    for name in result["artifacts"]:
+        _artifact(Path(project).resolve(), name)
+    return result
