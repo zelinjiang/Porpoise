@@ -1,92 +1,94 @@
 # Porpoise
 
-Porpoise runs one bounded task through local Codex sessions. A Python controller schedules the steps and checks allowance without model calls. A Codex supervisor delegates each step to one native worker. The last step uses a separate read-only verifier. The controller checks short answers and optional file contents independently.
+Give Codex one task in your own words. Porpoise keeps the local run going across usage windows while your computer stays awake. This is the unreleased V2 build, `0.3.0.dev0`. [Changes](CHANGELOG.md) · [Evidence and limits](V2.md)
 
-## Install the command-line tool
+**Porpoise manages the run.** It checks the signed-in account, signals when to stop assigning work, checks that everyone has stopped, saves progress, requests native compaction when needed, waits locally and resumes. It runs no extra model of its own. Account checks and waiting need no model requests. Codex work, handoffs, verification, repairs and compaction can all consume allowance.
 
-Use Python 3.9 or newer on macOS with an authenticated Codex command line installation on PATH. Porpoise has no third-party Python runtime dependencies. Tested with Python 3.9.6 and Codex 0.180.0-alpha.5.1. Other versions and platforms are unverified. See the [official App Server protocol](https://learn.chatgpt.com/docs/app-server) and [native subagent guide](https://learn.chatgpt.com/docs/agent-configuration/subagents?surface=app).
+**The native Codex supervisor manages the task.** It identifies your goal, constraints and acceptance criteria, plans small assignments, chooses which can run in parallel and decides whether the result meets your requirements. Native workers do the substantive work. A fresh worker independently checks the result before completion. Porpoise checks receipts and native activity. The supervisor judges what the evidence means.
 
-From the repository root, create a virtual environment and install Porpoise. The package is internal to the command-line tool. It provides no supported Python programming interface.
+Imagine asking Codex before bed to fix a report exporter and verify that existing reports still open. Leave your Mac awake, connected and the terminal running. If usage gets low, Codex can save a working parser and leave the unfinished exporter for fresh workers. After the limiting allowance resets and passes a fresh check, the same supervisor can continue. In the morning, inspect the files, evidence and outstanding work. The task ends as soon as it passes acceptance. A missing business decision can still block it. We tested this sequence with real work and simulated quota changes. A fully unattended run across a natural reset remains unverified.
+
+## Install
+
+Use Python 3.9 or later on macOS with the signed-in `codex` command on your executable search path. Tested on Python 3.9.6 and Codex 0.180.0-alpha.5.1. There are no third-party Python runtime dependencies or required orchestration skills. From this repository, run the following commands.
 
 ```sh
 python3 -m venv .venv
 source .venv/bin/activate
-python -m pip install --upgrade pip
 python -m pip install .
-porpoise --help
-```
-
-With the environment active, `porpoise` and `python -m porpoise` run the same command from any directory. The examples below use paths relative to the repository root.
-
-## Develop and test
-
-For development, use an editable install in the activated environment so source changes take effect immediately. Run the offline tests from the repository root. They use simulated responses and do not require Codex login.
-
-```sh
-python -m pip install -e .
-python -m unittest discover -s tests -v
-```
-
-## Run the examples
-
-Check your Codex setup. The quota command contacts the signed-in account without starting a model turn.
-
-```sh
-codex --version
 codex login status
 porpoise quota
+porpoise start --help
 ```
 
-The following examples use real model allowance and create persistent Codex sessions. Use empty, trusted directories. Keep the same state directory across restarts. The shell variable below isolates demo state from normal runs.
+The quota command prints the remaining percentages and reset times in Unix seconds without starting a model turn. `python -m porpoise` and `porpoise` use the same entry point.
+
+## Start one task
+
+Use an existing trusted project. Work turns request project writes, no shell network access and no interactive approvals. Keep the state directory outside the project. Run only one task at a time per project. These examples create real native threads and consume allowance.
 
 ```sh
 demo=$(mktemp -d)
-export PORPOISE_HOME="$demo/state"
-mkdir "$demo/files" "$demo/math"
-porpoise start examples/file-handoff.json --project "$demo/files" --simulate-reset-after label
-cat "$demo/files/label.txt"
+mkdir "$demo/short" "$demo/long"
+porpoise start --project "$demo/short" \
+  --prompt 'Create pier.txt with the single line 海湾 "A" $5 and a trailing newline. Verify the exact bytes.'
 ```
 
-Expect a run identifier, checkpoint path, one accepted label step, a simulated wait boundary, a different supervisor for inspection, then done. The file contains `ocean-blue` and one newline. The example uses a zero threshold to exercise replacement when uncached input is positive. The flag simulates the boundary only. All real quota and safety checks remain active.
-
-To test an intentional stop and restart, run the next command. Set RUN to the printed 32-character run identifier before using the remaining commands.
+The single quotes protect the double quotes and dollar sign from the shell. `--prompt` always means literal text, even if it looks like a path. For long text, embedded apostrophes or multiple lines, use `--prompt-file` with an 8-bit Unicode Transformation Format (UTF-8) text or Markdown file. Quoting the marker below prevents shell substitutions.
 
 ```sh
-porpoise start examples/arithmetic.json --project "$demo/math" --once
-RUN=replace_with_printed_identifier
-porpoise status "$demo/math" "$RUN"
-porpoise resume "$demo/math" "$RUN"
+cat > "$demo/night shift.md" <<'TASK'
+# Fictional tide log
+Create a three-row log with increasing times and distinct heights in metres.
+Write a beginner's guide under 80 words. Label all data fictional.
+Check the highest reading in the guide against the saved log.
+TASK
+
+porpoise start --project "$demo/long" --prompt-file "$demo/night shift.md" \
+  --quota-reserve 10 --context-threshold 70 --reasoning-effort medium
 ```
 
-Expect 41 followed by 82 with one supervisor and different workers if no replacement is due. Start each repeat in a fresh target directory. The controller never overwrites an existing declared output.
+Choose exactly one input. Porpoise stores the original text separately from the evolving checkpoint and passes it as data to Codex. It never interprets it as a script or a list of steps. No structured specification is required. Avoid secrets in either input.
 
-## Task contract
+| Start option | Default | Effect |
+| --- | --- | --- |
+| `--project` | Required | Local directory where Codex will work. |
+| `--prompt` or `--prompt-file` | One required | Direct instructions or a local text file. |
+| `--quota-reserve` | 10 | Five-hour percentage left for wrap-up, integer 0–99. Zero risks exhaustion. The weekly floor stays at 5%. |
+| `--context-threshold` | 70 | Request compaction only above this percentage at a verified quota pause, integer 1–100. |
+| `--model` | First resolved model | Keep this supervisor model on normal work, resume and any permitted replacement. |
+| `--reasoning-effort` | medium | Choose low, medium, high or xhigh where supported. Workers can use different settings. |
+| `--allow-new-thread` | Off | Permit a new supervisor after confirmed compaction failure or a reliable estimate still above the threshold. |
+| `--once` | Off | Return at the next safe boundary. Also available on resume. Omit for unattended operation. |
 
-Copy a fixture and supply a goal, constraints, decisions and an ordered list of steps. The project path is relative to the specification unless overridden. The specification must fit within 32,000 characters after serialization. Keep secrets out of it.
+## What happens near a limit
 
-- Give every step a unique lowercase name, task and exact short string `expect` (up to 512 characters). Expected answers stay out of the controller prompt. Specify how to format the answer in the task.
-- Set `verify` to true on the last step. State the independent acceptance procedure explicitly. A distinct worker does not guarantee independent reasoning.
-- Steps are read-only by default. A write step declares `write: true` and one new top-level text file encoded as UTF-8 (8-bit Unicode Transformation Format) with exact content. The controller rechecks declared outputs before dispatch and after completion. A verifier's optional `check_path` requires a successful command mentioning a previously declared path. That check alone cannot prove what the command read.
-- The sandbox allows workspace writes across the target project for a write step. The file contract is an acceptance check, not a path-specific sandbox. Use a dedicated workspace. The controller requests no network access for shell work and never grants approval requests. Keep tools, project instructions and skills trusted.
-- Leave `skill` null or supply `{"name":"example","path":"/absolute/path/to/SKILL.md"}` for a compatible task policy. The controller passes a native skill input. Avoid skills that also own waiting or dispatch. Arbitrary skill integration is unverified.
-- `timeout_seconds` sets the total run deadline, including stopped time. Allow enough time for a real reset. `context_threshold` is a nonnegative number of uncached input tokens. Fixture thresholds are demonstrations.
+1. Porpoise checks both windows before work and every 10–60 seconds during work. Checks get closer together near either floor. The supervisor receives stage changes without a model message for every poll.
+2. New assignments stop ten percentage points above the five-hour reserve, normally at 20% remaining. For very high reserves the stop line is capped at 99% so a full window can start. Active workers can finish. If they finish at 15%, the supervisor returns immediately. A verified task ends. Otherwise the controller saves progress and waits for reset, even though 15% is above the 10% reserve. A new run already inside this band waits before starting a supervisor.
+3. At the five-hour reserve or 5% weekly, whichever arrives first, the supervisor asks every active worker to save and stop. A missed first line goes straight to this stage. If work stalls, Porpoise escalates to native interruption. Interrupted work needs inspection and remains unfinished. Shared usage, polling and tool delays can overshoot a reserve. The controller never buys allowance or forces a reset.
+4. After checking native activity, idle threads, the supervisor's handoff and the saved checkpoint, Porpoise can compact a long context on the same thread while the cache may still be warm. Compaction needs available allowance and may cost more than it saves. Codex manages its own compaction during work. Missing or unreliable readings keep the original supervisor. Even a high estimate after successful compaction keeps that thread by default.
+5. Porpoise closes the local server and waits until three minutes after the latest limiting reset. It checks both windows again before work. New workers inspect partial results and continue only what remains. Keep the controller running. A terminated process cannot wake itself.
 
-## Quota and continuity
+## Inspect, resume or stop
 
-Both the five-hour and weekly windows must be current and included usage must be allowed. Missing, blocked or unrecognized responses stop execution. The controller never purchases credits or requests a reset. It checks before dispatch and after completion. During longer turns it polls every 240, 60 or 40 seconds as the lower remaining percentage falls from above 40 to 20–40 to below 20.
+Start and resume print a run identifier, checkpoint path, event log path and, once opened, the native supervisor identifier. Use the same project and state root for subsequent commands.
 
-At 10% or less in five hours or 5% or less weekly, the controller stops new steps and lets the current bounded turn drain. Polling cannot guarantee an exact reserve. After a clean stop it sleeps locally until three minutes after the latest limiting reset, then reads both windows again. No background service wakes a terminated controller.
+```sh
+PROJECT="$demo/long"
+RUN=replace_with_printed_run_identifier
+porpoise status "$PROJECT" "$RUN"
+```
 
-After recovery only, replace the supervisor if the latest input minus its cached portion exceeds the threshold. Otherwise resume the same native thread. The latest input approximates context and cache hits describe the previous request. Neither predicts the next bill. Cumulative totals count repeated prompts and model context capacity is a separate field. No controlled efficiency comparison has been made.
+- Inspect the supervisor in Codex where available. During ordinary work the supervisor is instructed to incorporate new requirements and preserve unaffected decisions. Native history confirmed one supervisor per isolated project. Sidebar placement, visible worker statuses, and sending updates or stopping from the desktop remain unverified. During a quota wait leave the thread idle.
+- Use `porpoise resume "$PROJECT" "$RUN"` after `--once` or a recoverable exit. It checks the previous work before continuing. Ordinary quota recovery needs no user action. A changed file is flagged for inspection. A missing or ambiguous completion can stop dispatch to avoid repeating work. Inspect the recorded reason and files.
+- Use `porpoise cancel "$PROJECT" "$RUN"` from another terminal, or press Control-C in the controller. An active run receives a stop request. Check status for confirmed cancellation. Cancellation preserves files, prevents automatic resume and ends the task. Start a new task for further work. A run already completed needs no cancellation.
 
-## State and failure boundaries
+### State and logs
 
-One project lock covers the run including waits. The default state root is `~/.local/state/porpoise`. Keep it stable, local and outside the project. Avoid overlapping workspaces and external writers. Codex owns native history. Porpoise saves a compact specification, remaining work implied by ordered step identifiers, receipts, artifact digests, process and thread references, usage and reset timestamps. It never archives a transcript or sends old messages to a new supervisor.
+The default root is `~/.local/state/porpoise`. Set `PORPOISE_HOME` before starting to choose another local root. Each project has a directory named by a hash of its path. Each run has its own directory. `checkpoint.json` contains the original instructions, initial and effective decisions, work, evidence, artifact hashes, worker receipts, settings and any wake time. A synchronized mirror can recover a damaged primary of the same generation. Keep these records private. Codex owns conversation history.
 
-Before dispatch, a synchronized atomic checkpoint records running status. To advance, require a matching child start and completion, completed parent and child turns, accepted answers, verified files and a clean dedicated server exit with no remaining process group. A checksum detects accidental checkpoint damage. It cannot detect removal of the entire state store or a valid rollback.
+Use `tail -f "/path/printed/by/porpoise/events.jsonl"` with the printed log path. Each line is a timestamped event with run and supervisor identifiers. Look for quota reads, drain, pause, interruptions, idle confirmations, checkpoints, compaction, waiting, rechecks, work and errors. The log contains operational metadata and omits task text and transcripts. Each run keeps the active log and up to three older files of about one mebibyte each. Rotation does not delete checkpoints.
 
-- Use `porpoise status PROJECT RUN` for the latest atomic snapshot, including during a wait. Use `--once` to stop at the next safe boundary. Use `porpoise resume PROJECT RUN` to continue a ready or waiting checkpoint. A stopped ready or waiting run can be abandoned with `porpoise cancel PROJECT RUN`. Cancellation leaves artifacts in place.
-- A deadline, unknown quota, mismatch or unexpected tool event can stop progress. An uncertain running checkpoint blocks automatic retries and new runs on that project. Inspect the recorded sessions and files manually. There is no automated repair for an ambiguous write.
-- Do not send extra turns or run external writers during a run. Interruption during a turn can require manual reconciliation. The local lock cannot control detached processes or other clients.
+## Development
 
-The examples have been tested with live Codex sessions and simulated quota resets. Recovery across a natural reset and manual intervention during execution remain unverified.
+Use `python -m pip install -e .` in the activated environment, then `python -m unittest discover -s tests -v`. The default suite runs offline and skips the optional native history check. [V2 evidence](V2.md) covers that check, measured behavior and remaining limitations. V1 fixed steps are historical and have no execution path.

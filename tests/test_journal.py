@@ -1,3 +1,4 @@
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
@@ -8,7 +9,7 @@ import unittest
 from unittest.mock import patch
 import uuid
 
-from porpoise.journal import Journal
+from porpoise.journal import Journal, JournalBusy
 
 
 class JournalTest(unittest.TestCase):
@@ -58,12 +59,80 @@ class JournalTest(unittest.TestCase):
                 [sys.executable, "-B", "-c", "import sys; sys.stdin.read()"],
                 stdin=subprocess.PIPE, pass_fds=(journal.fd,))
         with child:
-            with self.assertRaisesRegex(RuntimeError, "Cannot lock"):
+            with self.assertRaisesRegex(JournalBusy, "Cannot lock"):
                 with Journal(self.project):
                     self.fail("Locked project admitted a second controller")
             child.communicate(timeout=5)
         with Journal(self.project) as journal:
             journal.start(self.state)
+
+    def test_cancel_request_reaches_locked_writer_and_survives_restart(self):
+        state = dict(self.state, version=2)
+        run = state["run"]
+        client = Journal(self.project)
+        with Journal(self.project) as writer:
+            writer.start(state)
+            self.assertFalse(writer.cancel_requested(run))
+            self.assertTrue(client.request_cancel(run))
+            self.assertTrue(client.request_cancel(run))
+            self.assertTrue(writer.cancel_requested(run))
+            self.assertEqual(writer.snapshot(run), state)
+            writer.save(dict(state, status="ready"))
+            writer.path.write_text("{")  # Force recovery from the committed mirror.
+        with Journal(self.project) as writer:
+            self.assertEqual(writer.load(run)["status"], "ready")
+            self.assertTrue(writer.cancel_requested(run))
+            writer.save(dict(state, status="cancelled"))
+            writer.start(self.other)
+            self.assertFalse(writer.cancel_requested(self.other["run"]))
+
+    def test_cancel_validates_target_and_leaves_terminal_runs_alone(self):
+        with Journal(self.project) as journal:
+            for status in ("done", "cancelled"):
+                state = dict(self.state, run=uuid.uuid4().hex, version=2, status=status)
+                journal.start(state)
+                self.assertFalse(journal.request_cancel(state["run"]))
+                self.assertFalse(journal.cancel_requested(state["run"]))
+            journal.start(dict(self.state, version=1))
+            with self.assertRaisesRegex(RuntimeError, "V2"):
+                journal.request_cancel(self.state["run"])
+            journal.path.write_bytes(journal._path(state["run"]).read_bytes())
+            with self.assertRaisesRegex(RuntimeError, "identity"):
+                journal.request_cancel(self.state["run"])
+            self.assertFalse(journal.cancel_requested(self.state["run"]))
+
+    def test_events_rotate_and_exclude_checkpoint_content(self):
+        state = dict(self.state, version=2, supervisor="thread", contract="private",
+                     progress="private", last_error="private")
+        run = state["run"]
+        with Journal(self.project) as writer:
+            writer.start(state)
+            path = Journal(self.project).log_path(run)
+            self.assertEqual(path.parent, writer.path.parent)
+            writer.event(state, "quota", remaining=30)
+            with patch("porpoise.journal._LOG_BYTES", path.stat().st_size):
+                for remaining in range(29, 24, -1):
+                    writer.event(state, "quota", remaining=remaining)
+            files = sorted(path.parent.glob("events.jsonl*"))
+            self.assertEqual(len(files), 4)
+            for index, log in enumerate(files):
+                record = json.loads(log.read_bytes())
+                timestamp = datetime.fromisoformat(record.pop("timestamp"))
+                self.assertEqual(timestamp.tzinfo, timezone.utc)
+                self.assertEqual(record, dict(run=run, supervisor="thread", event="quota",
+                                              remaining=25 + index))
+            self.assertEqual(writer.load(run), state)
+        self.assertFalse(list(self.project.iterdir()))
+
+    def test_unchanged_checkpoint_is_checked_without_republishing(self):
+        with Journal(self.project) as journal:
+            journal.start(self.state)
+            with patch.object(journal, "_publish") as publish:
+                journal.save(self.state)
+                publish.assert_not_called()
+                journal.path.write_text("{")
+                with self.assertRaisesRegex(RuntimeError, "unreadable"):
+                    journal.save(self.state)
 
     def test_interrupted_replace_preserves_previous_state(self):
         with Journal(self.project) as journal:

@@ -1,5 +1,7 @@
 """Deterministic decisions from Codex App Server usage reads and notifications."""
 
+import time
+
 
 def _object(value, name):
     if not isinstance(value, dict):
@@ -42,29 +44,61 @@ def parse(result, now):
     return snapshot
 
 
-def wake_at(snapshot):
-    """Return when to recheck both windows, never permission to dispatch."""
-    limiting = [snapshot[key]["reset"] for key, floor in (("five", 10), ("week", 5))
+def drain_line(reserve):
+    # A full fresh window must remain usable even with a 90–99% reserve.
+    return min(99, reserve + 10)
+
+
+def draining(snapshot, reserve):
+    return snapshot["five"]["remaining"] <= drain_line(reserve) or snapshot["week"]["remaining"] <= 5
+
+
+def recheck_at(snapshot, reserve):
+    """Allow three minutes for the last limiting window to refresh."""
+    limiting = [snapshot[key]["reset"] for key, floor in (("five", drain_line(reserve)), ("week", 5))
                 if snapshot[key]["remaining"] <= floor]
     return max(limiting) + 180 if limiting else None
 
 
-def interval(snapshot):
-    """Swarm with Quota polling cadence in seconds."""
-    lowest = min(snapshot["five"]["remaining"], snapshot["week"]["remaining"])
-    return 240 if lowest > 40 else 60 if lowest >= 20 else 40
+def _margin(snapshot, reserve):
+    return min(snapshot["five"]["remaining"] - reserve,
+               snapshot["week"]["remaining"] - 5)
 
 
-def should_replace(usage, threshold):
-    """After recovery, require large input even if all observed cache hits persist.
+def limited(snapshot, reserve):
+    return _margin(snapshot, reserve) <= 0
 
-    The last request is a context proxy. Thread totals count repeated prefixes
-    many times and would trigger unnecessary supervisor changes.
-    """
-    last = _object(_object(usage, "tokenUsage").get("last"), "last token usage")
-    inputs, cached = last.get("inputTokens"), last.get("cachedInputTokens")
-    if type(inputs) is not int or type(cached) is not int or not 0 <= cached <= inputs:
-        raise ValueError("invalid input or cached token count")
-    if type(threshold) is not int or threshold < 0:
-        raise ValueError("invalid replacement threshold")
-    return inputs - cached > threshold
+
+def poll_seconds(snapshot, reserve):
+    """Shorten the interval over the last 30 percentage points above either floor."""
+    distance = min(30, max(0, _margin(snapshot, reserve)))
+    return 10 + 50 * (distance / 30) ** 2
+
+
+def read_limits(server):
+    """Server.limits validates each response with parse. Retry transport errors only."""
+    for delay in (10, 20, 40):
+        try:
+            return server.limits()
+        except (TimeoutError, ConnectionError):
+            pass
+        except RuntimeError as error:
+            # App Server reports remote failures as plain text.
+            message = str(error).lower()
+            if not any(hint in message for hint in (
+                    "429", "too many requests", "rate limited", "rate limit exceeded",
+                    "network", "timed out", "timeout", "connection reset",
+                    "error sending request", "temporarily unavailable", "502", "503", "504")):
+                raise
+        time.sleep(delay)
+    return server.limits()
+
+
+def context_percent(usage):
+    """Estimate current occupancy from the latest request, including cached tokens."""
+    usage = _object(usage, "tokenUsage")
+    total = _object(usage.get("last"), "last token usage").get("totalTokens")
+    window = usage.get("modelContextWindow")
+    if type(total) is not int or type(window) is not int or not 0 < total <= window:
+        raise ValueError("invalid last token count or model context window")
+    return 100 * total / window

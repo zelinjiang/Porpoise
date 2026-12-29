@@ -1,0 +1,8 @@
+{
+  "goal": "Make a short fictional tide log and a guide a first-time reader can follow.",
+  "constraints": ["Use only local text files. Label all data fictional. Keep the guide under 80 words."],
+  "acceptance": [
+    "The log has three increasing times and three distinct heights with units.",
+    "The guide correctly identifies the highest reading and explains how to read the log."
+  ]
+}

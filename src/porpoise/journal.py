@@ -1,4 +1,5 @@
-"""Single-writer checkpoints for a trusted, local Porpoise state directory."""
+"""Local checkpoints, cancellation requests and per-run event logs."""
+from datetime import datetime, timezone
 import fcntl
 import hashlib
 import json
@@ -6,6 +7,14 @@ import os
 from pathlib import Path
 import re
 import tempfile
+
+
+_LOG_BYTES = 1024 * 1024
+_LOG_BACKUPS = 3
+
+
+class JournalBusy(RuntimeError):
+    """Another process holds the project lock."""
 
 
 def _checksum(state):
@@ -48,6 +57,9 @@ class Journal:
             fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError as exc:
             os.close(self.fd)
+            self.fd = None
+            if isinstance(exc, BlockingIOError):
+                raise JournalBusy("Cannot lock project for exclusive use") from exc
             raise RuntimeError("Cannot lock project for exclusive use") from exc
         self.path = None
         return self
@@ -81,6 +93,42 @@ class Journal:
         self._validate(record["state"], run)
         return record["state"]
 
+    def request_cancel(self, run):
+        """Signal the writer without competing for its lock or rewriting its checkpoint."""
+        state = self.snapshot(run)
+        if state.get("version") != 2:
+            raise RuntimeError("Cancellation requires a V2 checkpoint")
+        if state["status"] in ("done", "cancelled"):
+            return False
+        marker = self._path(run).with_name("cancel.requested")
+        try:
+            marker.touch(mode=0o600, exist_ok=False)
+        except FileExistsError:
+            return True
+        _sync_directory(marker.parent)
+        return True
+
+    def cancel_requested(self, run):
+        return self._path(run).with_name("cancel.requested").exists()
+
+    def log_path(self, run):
+        return self._path(run).with_name("events.jsonl")
+
+    def event(self, state, name, **fields):
+        """Append only explicit event metadata. Never serialize the full checkpoint."""
+        self._require_open(state["run"])
+        fields.update(timestamp=datetime.now(timezone.utc).isoformat(), run=state["run"],
+                      supervisor=state.get("supervisor"), event=name)
+        line = (json.dumps(fields, allow_nan=False, ensure_ascii=False) + "\n").encode()
+        path = self.log_path(state["run"])
+        if path.exists() and path.stat().st_size + len(line) > _LOG_BYTES:
+            for index in range(_LOG_BACKUPS, 0, -1):
+                older = path.with_name(f"{path.name}.{index - 1}") if index > 1 else path
+                if older.exists():
+                    older.replace(path.with_name(f"{path.name}.{index}"))
+        with path.open("ab") as log:
+            log.write(line)
+
     def start(self, state: dict):
         if self.fd is None:
             raise RuntimeError("Journal is not locked")
@@ -99,33 +147,56 @@ class Journal:
     def load(self, run_id: str) -> dict:
         if self.fd is None:
             raise RuntimeError("Journal is not locked")
-        state = self.snapshot(run_id)
         self.path = self._path(run_id)
+        try:
+            state = self.snapshot(run_id)
+        except RuntimeError:
+            # A mirror is usable only for the committed generation. Never
+            # silently roll back across a dispatch intent or receipt.
+            mirror = self.path.with_name("mirror.json")
+            if not mirror.exists():
+                raise
+            state = json.loads(mirror.read_bytes())
+            self._validate(state, run_id)
+            if _checksum(state) != self.path.with_name("generation").read_text():
+                raise RuntimeError("Unconfirmed checkpoint generation")
+            self._write(state)
         self._digest = _checksum(state)
         return state
 
-    def save(self, state: dict):
-        run = state["run"]
+    def _require_open(self, run):
         if self.fd is None or self._path(run) != self.path:
             raise RuntimeError("Run does not match the open checkpoint")
+
+    def save(self, state: dict):
+        run = state["run"]
+        self._require_open(run)
         self._validate(state, run)
         previous = self.snapshot(run)
         if previous["status"] in ("done", "cancelled") or _checksum(previous) != self._digest:
             raise RuntimeError("Checkpoint already completed or changed")
-        self._write(state)
-
-    def _write(self, state):
         digest = _checksum(state)
-        with tempfile.NamedTemporaryFile(dir=self.path.parent, delete=False) as staged:
-            temp = Path(staged.name)
-            try:
-                staged.write(json.dumps(dict(state=state, sha256=digest), indent=2).encode())
-                staged.flush()
-                os.fsync(staged.fileno())
-                os.replace(temp, self.path)
-            finally:
-                temp.unlink(missing_ok=True)
-        _sync_directory(self.path.parent)
+        if digest != self._digest:
+            self._write(state, digest)
+
+    def _write(self, state, digest=None):
+        digest = digest or _checksum(state)
+        if state.get("version") == 2:
+            self._publish("generation", digest.encode())
+            self._publish("mirror.json", json.dumps(state).encode())
+        self._publish(self.path.name, json.dumps(dict(state=state, sha256=digest), indent=2).encode())
         if self.snapshot(state["run"]) != state:
             raise RuntimeError("Checkpoint readback mismatch")
         self._digest = digest
+
+    def _publish(self, name, data):
+        with tempfile.NamedTemporaryFile(dir=self.path.parent, delete=False) as staged:
+            temp = Path(staged.name)
+            try:
+                staged.write(data)
+                staged.flush()
+                os.fsync(staged.fileno())
+                os.replace(temp, self.path.with_name(name))
+            finally:
+                temp.unlink(missing_ok=True)
+        _sync_directory(self.path.parent)
