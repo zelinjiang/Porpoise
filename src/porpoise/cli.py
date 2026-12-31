@@ -4,14 +4,29 @@ import json
 from pathlib import Path
 import signal
 import sys
+import time
 
-from . import mission
+from . import mission, summary
 from .journal import Journal, JournalBusy
 from .native import Native
 
 
-def report(*parts):
-    print(*parts, flush=True)
+def report(*parts, raw=False):
+    message = " ".join(map(str, parts))
+    if raw:
+        print(message, flush=True)
+        return
+    stamp = mission.local_time(time.time())
+    if sys.stdout.isatty():
+        color = "32" if message.startswith(("🍺", "All agents stopped.", "🟢")) else "36"
+        if message.startswith(("Failure", "Stop unconfirmed", "Server cleanup also failed",
+                               "No task dispatched")):
+            color = "31"
+        elif message.startswith(("Pause", "Stopping", "⏳", "🛑", "User action", "Stopped",
+                                 "Connection unavailable", "Allowance unavailable")):
+            color = "33"
+        message = f"\033[{color}m{message}\033[0m"
+    print(f"[{stamp}] {message}", flush=True)
 
 
 def parse_args():
@@ -25,7 +40,9 @@ def parse_args():
                         help="local UTF-8 text or Markdown file with task instructions")
     start.add_argument("--project", type=Path, required=True)
     start.add_argument("--quota-reserve", type=int, default=10, metavar="PERCENT",
-                       help="five-hour reserve (default 10). Stop new assignments up to 10 points earlier")
+                       help="five-hour reserve (default 10). Set the higher drain line with --drain-threshold")
+    start.add_argument("--drain-threshold", type=int, metavar="PERCENT",
+                       help="stop new assignments above the reserve (default: reserve + 10)")
     start.add_argument("--context-threshold", type=int, default=70, metavar="PERCENT",
                        help="compact above this occupancy at a pause (default 70)")
     start.add_argument("--allow-new-thread", action="store_true",
@@ -69,15 +86,18 @@ def run(args):
                 if state.get("version") != 2:
                     raise ValueError("Only V2 open tasks are supported")
             report(run_id, journal.path)
+            report("log", journal.log_path(run_id))
             if args.command == "cancel":
                 if state["status"] in ("running", "compacting", "closing", "stopping"):
                     journal.request_cancel(run_id)
                     mission.advance(journal, run_id, report, once=True)
                 else:
+                    report("Stopping task...")
                     mission.cancel_run(journal, state)
-                    report("cancelled")
+                    report("🛑 Task stopped by user.")
+                    report(summary.terminal(state), raw=True)
                 return
-            report("log", journal.log_path(run_id))
+            report("Checking project and allowance." if args.command == "start" else "Checking saved task.")
             previous = signal.signal(signal.SIGINT, lambda *_: journal.request_cancel(run_id))
             try:
                 mission.advance(journal, run_id, report, args.once)
@@ -87,11 +107,11 @@ def run(args):
         if args.command != "cancel":
             raise
         pending = journal.request_cancel(args.run)
-        report(args.run, "cancellation requested" if pending else "already stopped")
+        report("Stopping task... cancellation requested" if pending else "already stopped", args.run)
 
 
 def main():
     try:
         run(parse_args())
     except (RuntimeError, ValueError, OSError, KeyError, TypeError) as error:
-        sys.exit(f"Stopped: {error}")
+        sys.exit(f"[{mission.local_time(time.time())}] Failed: {error}")

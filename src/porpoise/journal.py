@@ -6,7 +6,9 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import tempfile
+import time
 
 
 _LOG_BYTES = 1024 * 1024
@@ -129,16 +131,66 @@ class Journal:
         with path.open("ab") as log:
             log.write(line)
 
+    def _receipt(self, folder):
+        return _checksum(dict(run=folder.name, project=str(self.project))).encode()
+
+    def _retire(self, folder, state):
+        """Only reclaim a verified, terminal generation under the project lock."""
+        if (folder.is_symlink() or state.get("version") != 2 or state.get("pid")
+                or state.get("active") or state.get("wake")):
+            return
+        files = [folder / name for name in ("checkpoint.json", "mirror.json", "generation")]
+        cutoff = time.time() - 7 * 86400
+        try:
+            for field in ("started", "finished"):
+                if field in state and not (0 < state[field] < cutoff):
+                    return
+            for path in files:
+                info = path.lstat()
+                if not stat.S_ISREG(info.st_mode) or info.st_mtime >= cutoff or info.st_nlink != 1:
+                    return
+            digest = _checksum(state)
+            if files[2].read_text() != digest or json.loads(files[1].read_bytes()) != state:
+                return
+            # Publish the receipt before removing the primary so a directory
+            # of retained logs is distinguishable from a lost dispatch.
+            with (folder / "retired").open("xb") as output:
+                output.write(self._receipt(folder))
+                output.flush()
+                os.fsync(output.fileno())
+            _sync_directory(folder)
+            for path in reversed(files):
+                path.unlink()
+            _sync_directory(folder)
+        except (OSError, ValueError, TypeError):
+            # Leave uncertain records alone, including an interrupted cleanup.
+            return
+
+    def _retired(self, folder):
+        receipt = folder / "retired"
+        return (not folder.is_symlink() and receipt.is_file() and not receipt.is_symlink()
+                and not self._path(folder.name).exists()
+                and receipt.read_bytes() == self._receipt(folder))
+
     def start(self, state: dict):
         if self.fd is None:
             raise RuntimeError("Journal is not locked")
         run = state["run"]
         path = self._path(run)
         self._validate(state, run)
+        completed = []
         for entry in self.root.iterdir():
-            if entry.name != ".lock" and self.snapshot(entry.name)["status"] not in ("done", "cancelled"):
+            if entry.name == ".lock" or self._retired(entry):
+                continue
+            saved = self.snapshot(entry.name)
+            if saved["status"] not in ("done", "cancelled"):
                 raise RuntimeError(f"Unresolved run: {entry.name}")
-        # A missing checkpoint leaves a visible run directory, blocking dispatch.
+            if saved.get("version") == 2 and not entry.is_symlink():
+                completed.append(entry)
+        # An unresolved task or uncertain dispatch may still depend on old evidence.
+        for entry in completed:
+            self._retire(entry, self.snapshot(entry.name))
+        # A missing checkpoint without a retirement receipt still blocks dispatch.
         path.parent.mkdir(mode=0o700)
         _sync_directory(self.root)
         self.path = path

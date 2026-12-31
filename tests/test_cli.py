@@ -9,7 +9,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from porpoise import cli
+from porpoise import cli, server
 from porpoise.journal import Journal
 
 
@@ -46,6 +46,31 @@ class CommandTest(unittest.TestCase):
         self.assertEqual(state["version"], 2)
         self.assertEqual((state["reserve"], state["threshold"], state["effort"]), (10, 70, "medium"))
         self.assertFalse(state["allow_new"])
+
+    def test_codex_search_order_and_missing_command(self):
+        with patch("porpoise.server.shutil.which", return_value="/bin/codex") as lookup:
+            self.assertEqual(server.codex_path(), "/bin/codex")
+            lookup.assert_called_once_with("codex")
+        with patch("porpoise.server.shutil.which", side_effect=[None, "/Applications/bundled"]):
+            self.assertEqual(server.codex_path(), "/Applications/bundled")
+        with patch("porpoise.server.shutil.which", return_value=None):
+            with self.assertRaisesRegex(FileNotFoundError, "ChatGPT"):
+                server.codex_path()
+
+    def test_dispatch_threshold_is_independent(self):
+        for value in ("-1", "9", "10", "101"):
+            with self.assertRaisesRegex(SystemExit, "Drain threshold"):
+                self.invoke("start", "--project", self.project, "--prompt", "work",
+                            "--drain-threshold", value)
+        self.advance.assert_not_called()
+        state = self.start("--prompt", "work", "--drain-threshold", "96", "--quota-reserve", "93")
+        self.assertEqual((state["drain"], state["reserve"]), (96, 93))
+
+    def test_upper_edge_obeys_the_same_percentage_arithmetic(self):
+        with self.assertRaisesRegex(SystemExit, "Drain threshold"):
+            self.invoke("start", "--project", self.project, "--prompt", "work", "--quota-reserve", "91")
+        state = self.start("--prompt", "work", "--quota-reserve", "99", "--drain-threshold", "100")
+        self.assertEqual((state["reserve"], state["drain"]), (99, 100))
 
     def test_filename_is_literal_unless_prompt_file_requested(self):
         path = self.project / "任务 1.md"

@@ -5,6 +5,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 import uuid
@@ -24,6 +25,97 @@ class JournalTest(unittest.TestCase):
         self.project.mkdir()
         self.state = dict(project=str(self.project), run=uuid.uuid4().hex, status="working")
         self.other = dict(self.state, run=uuid.uuid4().hex)
+
+    def age(self, journal, age):
+        when = time.time() - age
+        for name in ("generation", "mirror.json", "checkpoint.json"):
+            os.utime(journal.path.with_name(name), (when, when))
+
+    def test_only_start_reclaims_confirmed_old_checkpoints_and_keeps_logs(self):
+        closed = dict(self.state, status="done", version=2)
+        with Journal(self.project) as writer:
+            writer.start(closed)
+            writer.event(closed, "done")
+            self.age(writer, 8 * 86400)
+            log = writer.log_path(closed["run"])
+            data = log.read_bytes()
+            folder = writer.path.parent
+            (folder / "result").write_text("retained")
+        with Journal(self.project) as writer:
+            self.assertEqual(writer.load(closed["run"]), closed)
+            writer.start(dict(self.other, status="cancelled", version=2))
+            for name in ("checkpoint.json", "mirror.json", "generation"):
+                self.assertFalse((folder / name).exists())
+            self.assertEqual(log.read_bytes(), data)
+            self.assertEqual((folder / "result").read_text(), "retained")
+            writer.start(dict(closed, run=uuid.uuid4().hex))
+
+    def test_seven_day_boundary_and_incomplete_runs_survive(self):
+        with Journal(self.project) as writer:
+            writer.start(dict(self.state, version=2, status="cancelled"))
+            first = writer.path
+            with patch("porpoise.journal.time.time", return_value=2000000000):
+                self.age(writer, 7 * 86400)
+                writer.start(dict(self.other, version=2, status="ready"))
+                self.assertTrue(first.exists())
+                self.age(writer, 8 * 86400)
+                with self.assertRaisesRegex(RuntimeError, "Unresolved"):
+                    writer.start(dict(self.other, run=uuid.uuid4().hex))
+                self.assertTrue(writer.path.exists())
+                self.assertEqual(writer.snapshot(self.other["run"])["status"], "ready")
+
+    def test_missing_dispatch_without_retirement_receipt_still_blocks_start(self):
+        with Journal(self.project) as writer:
+            writer.start(dict(self.state, version=2, status="ready"))
+            writer.path.unlink()
+            with self.assertRaises(RuntimeError):
+                writer.start(self.other)
+            self.assertTrue(writer.path.with_name("mirror.json").exists())
+            self.assertFalse(writer.path.with_name("retired").exists())
+
+    def test_cancelled_record_retires_only_at_start_and_keeps_log_and_marker(self):
+        with Journal(self.project) as writer:
+            saved = dict(self.state, version=2, status="ready")
+            writer.start(saved)
+            writer.request_cancel(saved["run"])
+            saved.update(status="cancelled")
+            writer.save(saved)
+            writer.event(saved, "cancelled")
+            old = writer.path
+            self.age(writer, 7 * 86400 + 30)
+            self.assertTrue(writer.snapshot(saved["run"]))
+            writer.start(self.other)
+            self.assertFalse(old.exists())
+            self.assertTrue(writer.log_path(saved["run"]).exists())
+            self.assertTrue(writer.cancel_requested(saved["run"]))
+
+    def test_uncertain_owner_and_unconfirmed_shutdown_are_preserved(self):
+        with Journal(self.project) as writer:
+            writer.start(dict(self.state, version=2, status="cancelled", pid=87654))
+            first = writer.path
+            self.age(writer, 8 * 86400)
+            writer.start(dict(self.other, version=2, status="done"))
+            old = writer.path
+            external = self.project / "unrelated"
+            external.write_bytes(old.with_name("mirror.json").read_bytes())
+            old.with_name("mirror.json").unlink()
+            old.with_name("mirror.json").symlink_to(external)
+            self.age(writer, 8 * 86400)
+            writer.start(dict(self.other, run=uuid.uuid4().hex))
+            self.assertTrue(first.is_file())
+            self.assertTrue(old.is_file())
+            self.assertTrue(external.is_file())
+            self.assertTrue(old.with_name("mirror.json").is_symlink())
+
+    def test_stale_inconsistent_mirror_is_preserved(self):
+        with Journal(self.project) as writer:
+            writer.start(dict(self.state, version=2, status="cancelled"))
+            old = writer.path
+            old.with_name("mirror.json").write_text("{}")
+            self.age(writer, 8 * 86400)
+            writer.start(self.other)
+            self.assertTrue(old.exists())
+            self.assertTrue(old.with_name("mirror.json").exists())
 
     def test_restart_and_exclusive_run(self):
         with Journal(self.project) as journal:

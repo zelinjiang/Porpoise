@@ -1,9 +1,10 @@
 """Recorded protocol shapes, simulated timing and account readings. No live work."""
 from pathlib import Path
+import time
 import unittest
 from unittest.mock import Mock, patch, call
 
-from porpoise.native import CompactFailure, Native, PauseViolation, UserStopped
+from porpoise.native import _Shutdown, CompactFailure, Native, PauseViolation, UserStopped
 
 
 def event(method, **params):
@@ -80,6 +81,42 @@ class NativeTests(unittest.TestCase):
         self.assertEqual(group.call_args_list, [call(42, 0)] * 4)
         self.assertEqual(sleep.call_args_list, [call(60)] * 3)
 
+    def test_access_probe_uses_native_profile_and_reports_missing_rights(self):
+        self.server.call = Mock(side_effect=[dict(exitCode=n, stderr="") for n in (0, 1, 1)])
+        with self.assertRaisesRegex(RuntimeError, "Permission denied.*read, write"):
+            self.server.verify_project(dict(activePermissionProfile=dict(id="selected")))
+        for i, flag in enumerate(("-x", "-r", "-w")):
+            self.assertEqual(self.server.call.call_args_list[i], call(
+                "command/exec", command=["/bin/test", flag, "."],
+                cwd=str(self.server.project), permissionProfile="selected"))
+
+    def test_unsupported_probe_distinguishes_inconclusive_result(self):
+        self.server.call = Mock(side_effect=RuntimeError("unavailable"))
+        policy = dict(type="workspaceWrite", writableRoots=[])
+        with self.assertRaisesRegex(RuntimeError, "Unable to verify"):
+            self.server.verify_project(dict(sandbox=policy))
+        self.assertEqual(self.server.call.call_args.kwargs["sandboxPolicy"], policy)
+
+    def test_read_only_supervisor_cannot_start_and_does_not_request_a_grant(self):
+        self.server.call = Mock(side_effect=[
+            dict(thread=dict(id="new", ephemeral=False, turns=[]), cwd=str(self.server.project),
+                 approvalPolicy="never", model="selected", reasoningEffort="high",
+                 sandbox=dict(type="readOnly", networkAccess=False)),
+            dict(exitCode=0, stderr=""), dict(exitCode=0, stderr=""), dict(exitCode=1, stderr="")])
+        with self.assertRaisesRegex(RuntimeError, "Permission denied.*write"):
+            self.server.open(None, None, "high")
+        methods = [m.args[0] for m in self.server.call.call_args_list]
+        self.assertEqual(methods, ["thread/start"] + ["command/exec"] * 3)
+        self.assertIsNone(self.server.session)
+        self.assertNotIn("sandbox", self.server.call.call_args_list[0].kwargs)
+        self.assertNotIn("approvalPolicy", self.server.call.call_args_list[0].kwargs)
+
+    def test_unusable_probe_result_is_not_a_denial_or_a_grant(self):
+        self.server.call = Mock(return_value=dict(exitCode=1, stderr="could not run test"))
+        with self.assertRaisesRegex(RuntimeError, "Unable to verify.*enter"):
+            self.server.verify_project(dict(sandbox=dict(type="workspaceWrite")))
+        self.server.call.assert_called_once()
+
     def test_pinned_thread_settings(self):
         response = dict(thread=dict(id="parent", ephemeral=False, turns=[]),
                         cwd=str(Path.cwd()), approvalPolicy="never",
@@ -88,6 +125,8 @@ class NativeTests(unittest.TestCase):
                                      writableRoots=[], excludeTmpdirEnvVar=True,
                                      excludeSlashTmp=True))
         def settings(method, **params):
+            if method == "command/exec":
+                return dict(exitCode=0, stderr="")
             if method == "thread/loaded/list":
                 return dict(data=[])
             if method == "thread/start":
@@ -98,7 +137,8 @@ class NativeTests(unittest.TestCase):
         for previous in (None, "parent"):
             self.assertEqual(self.server.open(previous, None if not previous else "selected",
                                               "high"), ("parent", "selected"))
-            config = self.server.call.call_args.kwargs["config"]
+            config = next(c.kwargs["config"] for c in reversed(self.server.call.call_args_list)
+                          if "config" in c.kwargs)
             self.assertEqual(config["model_reasoning_effort"], "high")
             self.assertEqual(config, {"agents.max_depth": 1, "model_reasoning_effort": "high"})
         for model, effort in (("other", "high"), ("selected", "medium")):
@@ -152,6 +192,15 @@ class NativeTests(unittest.TestCase):
     def signals(self):
         return [c.kwargs["params"]["input"][0]["text"].split()[0].rstrip(".")
                 for c in self.server.send.call_args_list if c.kwargs["method"] == "turn/steer"]
+
+    def test_drain_has_no_elapsed_time_limit(self):
+        shutdown = _Shutdown(self.server, "parent", "t")
+        shutdown.begin("drain")
+        shutdown.tick(time.monotonic() + 901)
+        self.assertEqual(shutdown.phase, "drain")
+        shutdown.begin("pause")
+        self.assertEqual(shutdown.phase, "pause")
+        self.assertLess(shutdown.deadline, time.monotonic() + 901)
 
     def test_early_drain_remains_latched_after_healthier_read(self):
         with patch("porpoise.native.quota.parse", side_effect=[limits(60), limits(90)]):

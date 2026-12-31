@@ -50,18 +50,19 @@ def parse(result, now):
     return snapshot
 
 
-def drain_line(reserve):
-    # A full fresh window must remain usable even with a 90–99% reserve.
-    return min(99, reserve + 10)
+def drain_line(reserve, threshold=None):
+    if threshold is not None:
+        return threshold
+    return reserve + 10
 
 
-def draining(snapshot, reserve):
-    return snapshot["five"]["remaining"] <= drain_line(reserve) or snapshot["week"]["remaining"] <= 5
+def draining(snapshot, reserve, threshold=None):
+    return snapshot["five"]["remaining"] <= drain_line(reserve, threshold) or snapshot["week"]["remaining"] <= 5
 
 
-def recheck_at(snapshot, reserve):
+def recheck_at(snapshot, reserve, threshold=None):
     """Allow three minutes for the last limiting window to refresh."""
-    limiting = [snapshot[key]["reset"] for key, floor in (("five", drain_line(reserve)), ("week", 5))
+    limiting = [snapshot[key]["reset"] for key, floor in (("five", drain_line(reserve, threshold)), ("week", 5))
                 if snapshot[key]["remaining"] <= floor]
     return max(limiting) + 180 if limiting else None
 
@@ -81,23 +82,51 @@ def poll_seconds(snapshot, reserve):
     return 10 + 50 * (distance / 30) ** 2
 
 
-def read_limits(server):
-    """Server.limits validates each response with parse. Retry transport errors only."""
-    for delay in (10, 20, 40):
+def network_failure(error):
+    # The local App Server transport is handled by the lifecycle controller.
+    message = str(error).lower()
+    if message.startswith("app server") or any(word in message for word in (
+            "unauthorized", "forbidden", "permission denied", "certificate", "invalid token")):
+        return False
+    return any(hint in message for hint in (
+        "network is unreachable", "network is down", "network error", "timed out",
+        "connection reset", "dns error",
+        "failed to lookup address", "connection refused", "connection failed",
+        "network timeout", "connect timeout", "request timeout"))
+
+
+def read_limits(server, wait=None):
+    """Only the live controller owns long waits. A probe never submits a turn."""
+    delays = iter((10, 20, 40))
+    offline = False
+    while True:
         try:
-            return server.limits()
-        except (TimeoutError, ConnectionError):
-            pass
-        except RuntimeError as error:
-            # App Server reports remote failures as plain text.
-            message = str(error).lower()
-            if not any(hint in message for hint in (
-                    "429", "too many requests", "rate limited", "rate limit exceeded",
-                    "network", "timed out", "timeout", "connection reset",
-                    "error sending request", "temporarily unavailable", "502", "503", "504")):
+            snapshot = server.limits()
+        except (RuntimeError, TimeoutError, ConnectionError) as error:
+            if isinstance(error, ConnectionError) and not isinstance(error, ConnectionResetError):
                 raise
-        time.sleep(delay)
-    return server.limits()
+            network = isinstance(error, ConnectionResetError) or network_failure(error)
+            transient = any(hint in str(error).lower() for hint in (
+                "429", "too many requests", "rate limited", "rate limit exceeded",
+                "temporarily unavailable", "error sending request", "network", "502", "503", "504"))
+            if not network and not isinstance(error, TimeoutError) and not transient:
+                raise
+            delay = next(delays, None)
+            if delay is None:
+                if not network or wait is None:
+                    raise
+                if not offline:
+                    server.event("network_wait")
+                    offline = True
+                delay = 60
+            if wait is None:
+                time.sleep(delay)
+            elif not wait(delay):
+                return None
+        else:
+            if offline:
+                server.event("network_restored")
+            return snapshot
 
 
 def context_percent(usage):

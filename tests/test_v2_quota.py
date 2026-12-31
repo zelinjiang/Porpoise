@@ -69,7 +69,8 @@ class QuotaTests(unittest.TestCase):
         sleep.assert_not_called()
 
     def test_drain_edge_and_high_reserves(self):
-        for reserve, line in ((0, 10), (10, 20), (50, 60), (90, 99), (99, 99)):
+        for reserve, line in ((0, 10), (10, 20), (50, 60), (90, 100)):
             self.assertTrue(quota.draining(snapshot(line, 80), reserve))
-            self.assertFalse(quota.draining(snapshot(line + 1, 80), reserve))
+            if line < 100:
+                self.assertFalse(quota.draining(snapshot(line + 1, 80), reserve))
             self.assertEqual(quota.recheck_at(snapshot(line, 5), reserve), 3180)

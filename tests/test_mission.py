@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import sys
+import signal
 import tempfile
 import unittest
 from unittest.mock import call, patch
@@ -25,7 +26,11 @@ def answer(text):
     return dict(type="agentMessage", phase="final_answer", text=text)
 
 
-class MissionTest(unittest.TestCase):
+class MissionFixture(unittest.TestCase):
+    # These recorded V2 responses use the old JSON handoff. Replay the same
+    # journal format a user resuming an open pre-goal run would have.
+    legacy = False
+
     def setUp(self):
         base = tempfile.TemporaryDirectory()
         self.addCleanup(base.cleanup)
@@ -40,7 +45,15 @@ class MissionTest(unittest.TestCase):
                            unfinished=[dict(id="draft", owner="writer", summary="finish")],
                            blockers=[], next="finish", evidence=[], artifacts=["draft"])
         self.patch(patch.dict(os.environ, PORPOISE_HOME=str(root / "state")))
-        self.patch(patch("porpoise.cli.report"))
+        if self.legacy:
+            original = Journal.start
+
+            def legacy_start(journal, state):
+                state.pop("native_goal")
+                original(journal, state)
+
+            self.patch(patch.object(Journal, "start", legacy_start))
+        self.report = self.patch(patch("porpoise.cli.report"))
         self.sleep = self.patch(patch("porpoise.mission.time.sleep"))
         self.clock = self.patch(patch("porpoise.mission.time.time", return_value=500))
         self.sleep.side_effect = lambda delay: setattr(self.clock, "return_value", self.clock.return_value + delay)
@@ -124,6 +137,9 @@ class MissionTest(unittest.TestCase):
         self.server.stop_snapshot = None
         return self.state()
 
+class MissionTest(MissionFixture):
+    legacy = True
+
     def test_compact_before_sleep_and_resume(self):
         state = self.boundary()
         self.assertEqual((state["threshold"], state["reserve"], state["effort"]), (70, 10, "medium"))
@@ -132,6 +148,7 @@ class MissionTest(unittest.TestCase):
         self.resume()
         self.assertEqual(sum(c.args[0] for c in self.sleep.call_args_list), 680)
         self.assertEqual(self.state()["status"], "done")
+        self.report.assert_any_call("Context compacted.")
         args = self.server.work.call_args.args
         self.assertEqual(args[:3], (state["supervisor"], "fixed", "medium"))
         for data in (state["contract"], state["progress"]):
@@ -245,6 +262,7 @@ class MissionTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "cleanup pending"):
             self.start()
         self.assertEqual(self.state()["status"], "closing")
+        self.assertFalse(any(str(c.args[0]).startswith("🍺") for c in self.report.call_args_list))
         with patch("porpoise.mission.os.killpg", return_value=None):
             with self.assertRaisesRegex(RuntimeError, "Prior server"):
                 self.resume()
@@ -285,12 +303,84 @@ class MissionTest(unittest.TestCase):
         self.resume()
         self.assertEqual(self.state()["status"], "done")
 
+    def test_custom_drain_and_ten_minute_rechecks(self):
+        self.steps = ["done"]
+        (self.project / "draft").write_text("complete")
+        self.server.limits.side_effect = [snapshot(96), snapshot(96), snapshot(97)]
+        self.invoke("start", "--project", self.project, "--prompt", self.spec,
+                    "--quota-reserve", "93", "--drain-threshold", "96")
+        self.assertEqual(self.clock.return_value, 1780)
+        output = [c.args[0] for c in self.report.call_args_list]
+        self.assertEqual(output.count("⏳ Waiting. Next allowance check"), 2)
+        self.assertEqual(output.count("🟢 Allowance restored."), 1)
+        self.assertIn("Task duration", output[-1])
+        self.assertIn("Subagents dispatched", output[-1])
+        self.assertIn("Five-hour windows", output[-1])
+        self.server.work.assert_called_once()
+        self.assertIn("96% five-hour", self.server.work.call_args.args[3])
+        self.assertEqual(self.state()["status"], "done")
+
+    def test_resume_does_not_repeat_the_initial_reset_wait(self):
+        self.server.limits.side_effect = [snapshot(20), snapshot(20), snapshot(80)]
+        self.start()
+        self.assertEqual(self.state()["wake"], 1180)
+        self.resume()
+        saved = self.state()
+        self.assertEqual(saved["wake"], 1780)
+        self.assertTrue(saved["rechecking"])
+        self.steps = ["done"]
+        (self.project / "draft").write_text("done")
+        self.resume()
+        self.assertNotIn("rechecking", self.state())
+        self.assertEqual(self.clock.return_value, 1780)
+        self.server.work.assert_called_once()
+
+    def test_network_probe_recovers_without_repeated_work(self):
+        self.steps = ["done"]
+        (self.project / "draft").write_text("complete")
+        self.server.limits.side_effect = [RuntimeError("network is down")] * 5 + [snapshot(80)]
+        self.start()
+        self.assertEqual(self.clock.return_value, 500 + 10 + 20 + 40 + 60 + 60)
+        self.server.work.assert_called_once()
+
+    def test_recheck_uses_both_windows_after_reset(self):
+        self.steps = ["done"]
+        (self.project / "draft").write_text("complete")
+        weekly = snapshot(100)
+        weekly["week"]["remaining"] = 5
+        self.server.limits.side_effect = [snapshot(10), weekly, snapshot(21)]
+        self.invoke("start", "--project", self.project, "--prompt", self.spec)
+        self.assertEqual(self.clock.return_value, 1780)
+        self.server.work.assert_called_once()
+
+    def test_throttle_does_not_enter_endless_network_wait(self):
+        self.server.limits.side_effect = RuntimeError("HTTP 429")
+        with self.assertRaisesRegex(RuntimeError, "429"):
+            self.start()
+        self.assertEqual(self.server.limits.call_count, 4)
+        self.server.work.assert_not_called()
+
+    def test_cancel_during_network_wait(self):
+        self.server.limits.side_effect = RuntimeError("network is unreachable")
+        def cancel(delay):
+            self.clock.return_value += delay
+            if self.clock.return_value > 570:
+                self.state()
+                Journal(self.project).request_cancel(self.run_id)
+        self.sleep.side_effect = cancel
+        self.start()
+        self.assertEqual(self.state()["status"], "cancelled")
+        self.assertEqual(self.server.limits.call_count, 4)
+        self.report.assert_any_call("Stopping task...")
+        self.report.assert_any_call("🛑 Task stopped by user.")
+        self.server.work.assert_not_called()
+
     def test_stale_after_wait_does_not_start_work(self):
         self.server.limits.side_effect = [snapshot(5), ValueError("stale"), snapshot(5)]
         self.start()
         self.assertEqual(self.state()["wake"], 1180)
         self.resume()
-        self.assertEqual(self.state()["wake"], 1180)
+        self.assertEqual(self.state()["wake"], self.clock.return_value + 600)
         self.server.work.assert_not_called()
         self.assertEqual(self.sleep.call_args_list, [call(5)] * 136 + [call(15)])
 
@@ -397,6 +487,17 @@ class MissionTest(unittest.TestCase):
         self.assertEqual(first["status"], "cancelled")
         with self.assertRaises(RuntimeError):
             self.resume()
+        self.server.work.assert_called_once()
+
+    def test_keyboard_stop_during_quota_wait(self):
+        before = signal.getsignal(signal.SIGINT)
+        self.boundary()
+        self.sleep.side_effect = lambda _: signal.raise_signal(signal.SIGINT)
+        self.resume()
+        calls = [c.args[0] for c in self.report.call_args_list]
+        self.assertLess(calls.index("Stopping task..."), calls.index("🛑 Task stopped by user."))
+        self.assertEqual(signal.getsignal(signal.SIGINT), before)
+        self.assertEqual(self.state()["status"], "cancelled")
         self.server.work.assert_called_once()
 
     def test_live_cancel_during_reset_wait(self):

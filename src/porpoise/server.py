@@ -2,6 +2,8 @@
 from collections import deque
 import json
 import queue
+from pathlib import Path
+import shutil
 import subprocess
 import threading
 import time
@@ -21,6 +23,19 @@ def read_lines(pipe, inbox, closed):
     closed.set()
 
 
+def codex_path():
+    command = shutil.which("codex")
+    if command:
+        return command
+    bundled = "ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex"
+    for root in (Path("/Applications"), Path.home() / "Applications"):
+        command = shutil.which(str(root / bundled))
+        if command:
+            return command
+    raise FileNotFoundError("Codex executable missing. Check your command search path "
+                            "or the ChatGPT application in /Applications or ~/Applications.")
+
+
 class Server:
     def __init__(self, project, fd=None):
         self.project = project
@@ -38,14 +53,14 @@ class Server:
 
     def __enter__(self):
         self.proc = subprocess.Popen(
-            ["codex", "app-server", "--stdio"], cwd=self.project, text=True,
+            [codex_path(), "app-server", "--stdio"], cwd=self.project, text=True,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, start_new_session=True,
             pass_fds=() if self.fd is None else (self.fd,))
         threading.Thread(target=read_lines, args=(self.proc.stdout, self.inbox, self.output_closed),
                          daemon=True).start()
         try:
             self.call("initialize", capabilities=dict(experimentalApi=True),
-                      clientInfo=dict(name="porpoise", version="0.3.0.dev0"))
+                      clientInfo=dict(name="porpoise", version="0.4.0.dev0"))
             self.send(method="initialized")
         except BaseException as error:
             self.__exit__(type(error), error, error.__traceback__)
@@ -57,6 +72,8 @@ class Server:
             error.stage = self.stage
         try:
             self.close()
+            if error is not None:
+                error.server_stopped = True
         except Exception as cleanup:
             if error is None:
                 cleanup.stage = "shutdown"
