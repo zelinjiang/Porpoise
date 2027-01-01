@@ -1,6 +1,6 @@
 # Porpoise
 
-Give Codex one task in your own words. Porpoise keeps the local run going across usage windows while your computer stays awake. [Changes since V2](CHANGELOG.md)
+Give Codex one task in your own words. Porpoise keeps the local run going across usage windows while your computer stays awake. [Changelog](CHANGELOG.md)
 
 **Porpoise manages the run.** It checks the signed-in account, signals when to stop assigning work, checks that everyone has stopped, saves progress, requests native compaction when needed, waits locally and resumes. It runs no extra model of its own. Account checks and waiting need no model requests. Codex work, handoffs, verification, repairs and compaction can all consume allowance.
 
